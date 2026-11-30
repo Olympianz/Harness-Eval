@@ -20,7 +20,12 @@ const denied = () => reply(401, { error: "需要平台管理员密钥" });
 export async function GET(request: Request) {
   if (!isOperator(request)) return denied();
   try {
-    const tenants = await withWorkspaceDb(sql => sql`SELECT id, name, active FROM public.eval_tenant ORDER BY created_at, id`);
+    const tenants = await withWorkspaceDb(sql => sql`
+      SELECT t.id, t.name, t.active,
+        ARRAY(SELECT m.username FROM public.eval_member m
+              WHERE m.tenant_id = t.id AND m.role = 'admin' AND m.active
+              ORDER BY m.username) AS admins
+      FROM public.eval_tenant t ORDER BY t.created_at, t.id`);
     return reply(200, { tenants });
   } catch (error) {
     return reply(503, tenantDatabaseFailure(error, "租户列表暂时无法读取"));

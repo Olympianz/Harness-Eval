@@ -4,8 +4,9 @@ import { useState } from "react";
 import { z } from "zod";
 import { KeyEntry } from "../key-entry";
 
-type Tenant = { id: string; name: string; active: boolean };
-const responseSchema = z.object({ error: z.string().optional(), key: z.string().optional(), tenants: z.array(z.object({id:z.string(),name:z.string(),active:z.boolean()})).optional() });
+const tenantSchema = z.object({ id: z.string(), name: z.string(), active: z.boolean(), admins: z.array(z.string()) });
+type Tenant = z.infer<typeof tenantSchema>;
+const responseSchema = z.object({ error: z.string().optional(), key: z.string().optional(), tenants: z.array(tenantSchema).optional() });
 type Operation =
   | { action: "create"; name: string }
   | { action: "configure"; id: string; name: string; active: boolean }
@@ -20,7 +21,7 @@ function TenantEditor({ tenant, busy, submit }: {
   const [active, setActive] = useState(tenant.active);
   const [projectId, setProjectId] = useState("default");
   return <article className="tenant-card">
-    <h2>{tenant.name}</h2><p>{tenant.active ? "运行中" : "已停用"} · <code>{tenant.id}</code></p>
+    <h2>{tenant.name}</h2><p>{tenant.active ? "运行中" : "已停用"} · 企业 ID <code>{tenant.id}</code></p>
     <fieldset disabled={busy}>
       <form onSubmit={event => {
         event.preventDefault();
@@ -31,17 +32,16 @@ function TenantEditor({ tenant, busy, submit }: {
         <label><input type="checkbox" checked={active} onChange={e => setActive(e.target.checked)} /> 启用租户</label>
         <button>保存配置</button>
       </form>
-      <details><summary>开通首位租户管理员</summary>
+      {tenant.admins.length > 0 ? <p>管理员账号：<strong>{tenant.admins.join("、")}</strong></p> : <details><summary>开通首位租户管理员</summary>
         <form onSubmit={e=>{
           e.preventDefault();const form=e.currentTarget;const data=new FormData(form);
           submit({action:"bootstrap",id:tenant.id,username:String(data.get("username")),password:String(data.get("password"))});
-          form.reset();
         }}>
           <label>管理员账号<input name="username" required pattern="[A-Za-z0-9][A-Za-z0-9._\-]{1,63}" /></label>
           <label>初始密码<input type="password" name="password" minLength={12} required autoComplete="new-password" /></label>
           <button disabled={!tenant.active}>开通管理员</button>
         </form>
-      </details>
+      </details>}
       <button onClick={() => { if (confirm("轮换后原工作区密钥立即失效。继续？")) submit({ action: "rotate", id: tenant.id }); }}>轮换企业访问密钥</button>
       <form onSubmit={e => {
         e.preventDefault();
@@ -81,7 +81,10 @@ export default function Admin() {
       const res = await fetch("/api/admin/tenants", { method: "POST",
         headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" }, body: JSON.stringify(op) });
       const data = responseSchema.parse(await res.json());
-      if (!res.ok) throw Error(data.error || "操作失败");
+      if (!res.ok) {
+        if (op.action === "bootstrap" && res.status === 409) await list(token);
+        throw Error(data.error || "操作失败");
+      }
       const company = op.action === "create" ? op.name : tenants.find(t => t.id === op.id)?.name;
       if (data.key) setIssued({ label: company + (op.action === "ingest" ? " · " + op.projectId + " 接入密钥" : " · 企业访问密钥"), key: data.key });
       if (op.action === "create") setName("");
