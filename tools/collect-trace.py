@@ -14,10 +14,26 @@ MAX_OUTPUT = 5 * 1024 * 1024
 STAGES = {"意图", "规划", "Skill", "Tool", "聚合", "验证"}
 
 
-def text(value, label, maximum=240):
-    if not isinstance(value, str) or not value.strip() or len(value) > maximum:
-        raise ValueError(f"{label} must be a nonempty string (max {maximum})")
+def utf16_length(value):
+    return len(value.encode("utf-16-le", "surrogatepass")) // 2
+
+
+def has_surrogate(value):
+    return any(0xD800 <= ord(char) <= 0xDFFF for char in value)
+
+
+def check_text_value(value, label):
+    if "\x00" in value:
+        raise ValueError(f"{label} must not contain NUL characters")
+    if has_surrogate(value):
+        raise ValueError(f"{label} must contain valid Unicode")
     return value
+
+
+def text(value, label, maximum=240):
+    if not isinstance(value, str) or not value.strip() or utf16_length(value) > maximum:
+        raise ValueError(f"{label} must be a nonempty string (max {maximum} UTF-16 code units)")
+    return check_text_value(value, label)
 
 
 def count(value, label):
@@ -46,9 +62,9 @@ def generic(data):
         run["durationMs"] = count(data["durationMs"], "durationMs")
     for key in ("predictedTool", "predictedSkill"):
         if data.get(key) is not None:
-            if not isinstance(data[key], str) or len(data[key]) > 240:
+            if not isinstance(data[key], str) or utf16_length(data[key]) > 240:
                 raise ValueError("invalid " + key)
-            run[key] = data[key]
+            run[key] = check_text_value(data[key], key)
     return run
 
 
@@ -258,7 +274,7 @@ def publish(run, args):
                 value = review.get(field, record.get(field))
                 if not isinstance(value, str):
                     raise ValueError(f"legacy import requires reviewed {field}; empty string means none")
-                labels[field] = value
+                labels[field] = check_text_value(value, field)
             duration = count(review.get("durationMs", record.get("durationMs")), "observed durationMs")
             tokens = count(review.get("tokens", record.get("tokens")), "observed tokens")
             steps = [{"stage":s["stage"], "observation":s["name"], "status":s["status"]}
