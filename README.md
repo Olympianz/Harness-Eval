@@ -108,3 +108,7 @@ pnpm deploy
 ## 接入本地 Agent 的运行记录
 
 Codex、Hermes、OTLP/JSON 文件和自研 Agent 可以按项目接入。采集器生成可重试的本地文件，通过项目密钥上报 NAS，也可以在页面中导入。运行先进入 Trace 观察，人工确认后纳入 Dataset。详见[多 Agent Trace 接入与验证](docs/local-agent-traces.md)。
+
+## 同步 DeepSeek Harness 会话
+
+本机 DeepSeek Harness 的 zstd 会话日志可以通过 `pnpm dsh:init`（首次配置）和 `pnpm dsh:sync` 一键转换并按项目上报；只导出已结束轮次，默认不上报对话正文、reasoning、工具参数和输出。首次配置（含企业 `/admin` 项目接入密钥）、Cloudflare Access、隐私说明和常见错误见 [DeepSeek Harness Trace 一键同步](docs/deepseek-harness.md)。

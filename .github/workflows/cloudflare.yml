@@ -20,7 +20,7 @@ jobs:
       - uses: pnpm/action-setup@v4
       - run: pnpm install --frozen-lockfile
       - run: python3 -B -m unittest discover -s tests
-      - run: node --test tests/eval.test.mjs
+      - run: node --test tests/*.test.mjs
       - run: pnpm typecheck
       - run: pnpm lint
       - run: pnpm deploy:dry-run
