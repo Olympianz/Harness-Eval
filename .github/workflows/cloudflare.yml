@@ -20,12 +20,87 @@ jobs:
       - uses: pnpm/action-setup@v4
       - run: pnpm install --frozen-lockfile
       - run: python3 -B -m unittest discover -s tests
-      - run: node --test tests/eval.test.mjs
+      - run: node --test tests/*.test.mjs
       - run: pnpm typecheck
       - run: pnpm lint
       - run: pnpm deploy:dry-run
+  integration:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: ci-test-postgres-admin-password
+          POSTGRES_DB: harness_eval
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d harness_eval"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      PGHOST: 127.0.0.1
+      PGPORT: '5432'
+      PGDATABASE: harness_eval
+      PGUSER: harness_app
+      PGPASSWORD: ci-test-app-password
+      WORKSPACE_TOKEN: ci-test-workspace-token-not-a-secret
+      TRACE_INGEST_TOKEN: ci-test-trace-ingest-token-not-a-secret
+      TRACE_INGEST_KEYS: '{"default":"ci-test-trace-ingest-token-not-a-secret"}'
+      TENANT_ADMIN_TOKEN: ci-test-tenant-admin-token-not-a-secret
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: pnpm/action-setup@v4
+      - run: pnpm install --frozen-lockfile
+      - name: Initialize PostgreSQL schema
+        run: |
+          set -euo pipefail
+          docker exec -i -e PGPASSWORD=ci-test-postgres-admin-password "${{ job.services.postgres.id }}" \
+            psql -X -q -v ON_ERROR_STOP=1 -h 127.0.0.1 -U postgres -d harness_eval < deploy/nas/init.sql
+          docker exec -i -e PGPASSWORD=ci-test-postgres-admin-password "${{ job.services.postgres.id }}" \
+            psql -X -q -v ON_ERROR_STOP=1 -h 127.0.0.1 -U postgres -d harness_eval \
+            -c "ALTER ROLE harness_app WITH LOGIN PASSWORD 'ci-test-app-password';"
+      - run: pnpm build:nas
+      - name: Run integration checks against NAS-mode server
+        run: |
+          set -euo pipefail
+          reset_db() {
+            docker exec -i -e PGPASSWORD=ci-test-postgres-admin-password "${{ job.services.postgres.id }}" \
+              psql -X -q -v ON_ERROR_STOP=1 -h 127.0.0.1 -U postgres -d harness_eval \
+              -c 'TRUNCATE public.eval_member_session, public.eval_member, public.eval_ingest_key, public.eval_tenant, public.harness_workspace RESTART IDENTITY CASCADE;'
+          }
+          HOSTNAME=127.0.0.1 PORT=25438 node .next/standalone/server.js > /tmp/harness-app.log 2>&1 &
+          app_pid=$!
+          trap 'kill "$app_pid" 2>/dev/null || true' EXIT
+          ready=0
+          for attempt in $(seq 1 60); do
+            if curl -sS -o /dev/null --max-time 2 http://127.0.0.1:25438/; then
+              ready=1
+              break
+            fi
+            if ! kill -0 "$app_pid" 2>/dev/null; then
+              cat /tmp/harness-app.log
+              exit 1
+            fi
+            sleep 1
+          done
+          if [ "$ready" != 1 ]; then
+            cat /tmp/harness-app.log
+            exit 1
+          fi
+          reset_db
+          python3 tests/check-ingestion.py
+          reset_db
+          python3 tests/check-tenants.py
+          reset_db
+          python3 tests/check-members.py
   deploy:
-    needs: check
+    needs: [check, integration]
     if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && vars.CLOUDFLARE_DEPLOY_ENABLED == 'true'
     runs-on: ubuntu-latest
     environment: production
