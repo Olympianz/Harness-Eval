@@ -9,6 +9,7 @@ from pathlib import Path
 from urllib import error, parse, request
 
 REDACTED = "[REDACTED]"
+MAX_ACK = 1024 * 1024
 
 
 class NoRedirect(request.HTTPRedirectHandler):
@@ -17,10 +18,34 @@ class NoRedirect(request.HTTPRedirectHandler):
         return None
 
 
+def secret_variants(secrets):
+    variants = set()
+    for secret in secrets:
+        if not isinstance(secret, str):
+            continue
+        for seed in {secret, secret.strip()}:
+            if not seed:
+                continue
+            variants.add(seed)
+            level = {seed}
+            for _ in range(6):
+                following = set()
+                for value in level:
+                    for ensure_ascii in (False, True):
+                        escaped = json.dumps(value, ensure_ascii=ensure_ascii)[1:-1]
+                        if escaped and escaped != value and escaped not in variants:
+                            following.add(escaped)
+                if not following:
+                    break
+                variants.update(following)
+                level = following
+    return sorted(variants, key=len, reverse=True)
+
+
 def redact(text, secrets):
     output = str(text)
-    for secret in sorted({s for s in secrets if isinstance(s, str) and s}, key=len, reverse=True):
-        output = output.replace(secret, REDACTED)
+    for variant in secret_variants(secrets):
+        output = output.replace(variant, REDACTED)
     return output
 
 
@@ -30,8 +55,27 @@ def sanitize(value, secrets):
     if isinstance(value, list):
         return [sanitize(item, secrets) for item in value]
     if isinstance(value, dict):
-        return {key: sanitize(item, secrets) for key, item in value.items()}
+        result = {}
+        for key, item in value.items():
+            safe_key = redact(key, secrets) if isinstance(key, str) else str(key)
+            result[safe_key] = sanitize(item, secrets)
+        return result
     return value
+
+
+def safe_error_detail(payload, secrets):
+    # Only echo a short, single-line sanitized message; never a raw response body.
+    if not isinstance(payload, dict):
+        return ""
+    message = payload.get("error")
+    if not isinstance(message, str):
+        return ""
+    cleaned = redact(message, secrets).strip()
+    if not cleaned or len(cleaned) > 300:
+        return ""
+    if any(ord(char) < 0x20 or ord(char) == 0x7f for char in cleaned):
+        return ""
+    return cleaned
 
 
 def credentials():
@@ -83,8 +127,11 @@ def push(path, base):
     for attempt in range(4):
         try:
             with opener.open(req,timeout=20) as res:
+                raw = res.read(MAX_ACK + 1)
+                if len(raw) > MAX_ACK:
+                    raise ValueError("invalid server acknowledgement")
                 try:
-                    receipt = json.load(res)
+                    receipt = json.loads(raw)
                 except ValueError:
                     raise ValueError("invalid server acknowledgement") from None
                 if res.status not in (200,201) or not isinstance(receipt,dict) or receipt.get("status") not in ("created","duplicate"):
@@ -94,14 +141,15 @@ def push(path, base):
         except error.HTTPError as exc:
             if exc.code not in (429,500,502,503,504) or attempt==3:
                 detail = "检查 Access 服务令牌及项目密钥" if exc.code in (301,302,303,307,308,401,403) else ""
-                if exc.headers.get_content_type()=="application/json":
-                    try:
+                try:
+                    if exc.headers.get_content_type()=="application/json":
                         payload = json.loads(exc.read(8192))
-                        if isinstance(payload, dict) and isinstance(payload.get("error"), str):
-                            detail = payload["error"]
-                    except (ValueError,AttributeError):
-                        pass
-                raise ValueError(redact(f"HTTP {exc.code} {detail}", secrets)) from None
+                        safe = safe_error_detail(payload, secrets)
+                        if safe:
+                            detail = safe
+                except Exception:
+                    pass
+                raise ValueError(redact(f"HTTP {exc.code} {detail}".strip(), secrets)) from None
         except (error.URLError, TimeoutError, ConnectionError):
             if attempt==3:
                 raise ValueError("connection failed after four attempts") from None
@@ -120,4 +168,5 @@ if __name__ == "__main__":
     try:
         push(args.file,args.url)
     except Exception as exc:
-        sys.exit(redact(f"上报失败，本地文件保留。{exc}", secrets))
+        detail = redact(str(exc), secrets) if isinstance(exc, (ValueError, OSError)) else "未知错误"
+        sys.exit(redact(f"上报失败，本地文件保留。{detail}", secrets))

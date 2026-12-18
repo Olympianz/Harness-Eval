@@ -28,12 +28,18 @@ const CF_ID_KEYS = ["cfAccessClientId", "CF_ACCESS_CLIENT_ID"];
 const CF_SECRET_KEYS = ["cfAccessClientSecret", "CF_ACCESS_CLIENT_SECRET"];
 const ORIGIN_KEYS = ["origin", "credentialOrigin"];
 
-const COMMAND_FLAGS = {
-  init: new Set(["url", "project", "projectId", "token", "clientId", "clientSecret", "config", "json"]),
-  sync: new Set([
-    "all", "session", "since", "project", "projectId", "case", "version", "outbox",
-    "context", "local", "dryRun", "json", "config", "sessionsRoot",
-  ]),
+const COMMAND_OPTIONS = {
+  init: {
+    boolean: new Set(["json"]),
+    value: new Set(["url", "project", "token", "client-id", "client-secret", "config"]),
+  },
+  sync: {
+    boolean: new Set(["all", "local", "dry-run", "json"]),
+    value: new Set([
+      "session", "since", "project", "case", "version", "outbox",
+      "context", "config", "sessions-root",
+    ]),
+  },
 };
 
 const USAGE = `用法：
@@ -48,12 +54,15 @@ const USAGE = `用法：
   CF_ACCESS_CLIENT_ID, CF_ACCESS_CLIENT_SECRET
 配置文件默认路径：~/.config/harness-eval/dsh-trace.json（目录 0700、文件 0600）
 配置文件中的凭据绑定到 init 时的实验台 origin；切换地址后需重新 init
-或通过环境变量显式提供凭据。未知参数或缺少参数值会直接报错退出。
+或通过环境变量显式提供凭据。只接受上面列出的精确选项名；未知、重复、
+变体、空值、缺少参数值或给布尔参数赋值都会直接报错退出。
 `;
 
 class UsageError extends Error {}
 
 const REDACTION_SECRETS = new Set();
+let redactionVariantsCache = null;
+let redactionCacheKey = "";
 
 function registerSecrets(...values) {
   for (const value of values) {
@@ -62,13 +71,51 @@ function registerSecrets(...values) {
       if (candidate) REDACTION_SECRETS.add(candidate);
     }
   }
+  redactionVariantsCache = null;
+}
+
+function jsonEscapedContent(text, asciiOnly) {
+  let encoded = JSON.stringify(text).slice(1, -1);
+  if (asciiOnly) {
+    encoded = encoded.replace(/[\u007f-\uffff]/g, (character) =>
+      `\\u${character.charCodeAt(0).toString(16).padStart(4, "0")}`);
+  }
+  return encoded;
+}
+
+function redactionVariants() {
+  const key = JSON.stringify([...REDACTION_SECRETS].sort());
+  if (redactionVariantsCache && redactionCacheKey === key) return redactionVariantsCache;
+  const variants = new Set();
+  for (const secret of REDACTION_SECRETS) {
+    for (const seed of new Set([secret, secret.trim()])) {
+      if (!seed) continue;
+      variants.add(seed);
+      let level = new Set([seed]);
+      for (let depth = 0; depth < 6; depth += 1) {
+        const next = new Set();
+        for (const value of level) {
+          for (const asciiOnly of [false, true]) {
+            const escaped = jsonEscapedContent(value, asciiOnly);
+            if (escaped && escaped !== value && !variants.has(escaped)) next.add(escaped);
+          }
+        }
+        if (next.size === 0) break;
+        for (const item of next) variants.add(item);
+        level = next;
+      }
+    }
+  }
+  redactionVariantsCache = [...variants].sort((left, right) => right.length - left.length);
+  redactionCacheKey = key;
+  return redactionVariantsCache;
 }
 
 function redactSecrets(value) {
   let text = String(value ?? "");
-  const secrets = [...REDACTION_SECRETS].sort((left, right) => right.length - left.length);
-  for (const secret of secrets) {
-    text = text.split(secret).join("[REDACTED]");
+  for (const variant of redactionVariants()) {
+    if (!variant) continue;
+    text = text.split(variant).join("[REDACTED]");
   }
   return text;
 }
@@ -78,7 +125,9 @@ function redactValue(value) {
   if (Array.isArray(value)) return value.map(redactValue);
   if (value && typeof value === "object") {
     const copy = {};
-    for (const [key, item] of Object.entries(value)) copy[key] = redactValue(item);
+    for (const [key, item] of Object.entries(value)) {
+      copy[redactSecrets(key)] = redactValue(item);
+    }
     return copy;
   }
   return value;
@@ -112,10 +161,25 @@ function clip(value, maximum) {
   return result;
 }
 
+function hasUnpairedSurrogate(text) {
+  for (let index = 0; index < text.length; index += 1) {
+    const code = text.charCodeAt(index);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = index + 1 < text.length ? text.charCodeAt(index + 1) : 0;
+      if (next < 0xdc00 || next > 0xdfff) return true;
+      index += 1;
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function explicitText(value, label, maximum = MAX_TEXT) {
   const text = str(value);
   if (!text) throw new UsageError(`${label} 不能为空`);
   if (CONTROL_CHARS.test(text)) throw new UsageError(`${label} 不能包含换行或控制字符`);
+  if (hasUnpairedSurrogate(text)) throw new UsageError(`${label} 包含无效的 Unicode 字符`);
   if (text.length > maximum) {
     throw new UsageError(`${label} 不能超过 ${maximum} 个字符（按服务端 JS 长度校验）`);
   }
@@ -203,14 +267,55 @@ function readConfig(filePath) {
   return data;
 }
 
+function configDirectoryIsDedicated(dir) {
+  const defaultDir = path.join(homeDir(), ".config", "harness-eval");
+  return path.resolve(dir) === path.resolve(defaultDir);
+}
+
+function prepareConfigDirectory(dir) {
+  const resolved = path.resolve(dir);
+  let existing = null;
+  try {
+    existing = fs.statSync(resolved);
+  } catch (error) {
+    if (error.code !== "ENOENT") throw error;
+  }
+  if (existing) {
+    if (!existing.isDirectory()) throw new Error("配置路径的父级不是目录");
+    // Only the tool's own default directory is tightened in place; custom or
+    // shared directories must keep their existing permissions.
+    if (configDirectoryIsDedicated(resolved)) fs.chmodSync(resolved, 0o700);
+    return;
+  }
+  const missing = [];
+  let current = resolved;
+  for (;;) {
+    try {
+      const stat = fs.statSync(current);
+      if (!stat.isDirectory()) throw new Error("配置路径的父级不是目录");
+      break;
+    } catch (error) {
+      if (error.code !== "ENOENT") throw error;
+      missing.unshift(current);
+      const parent = path.dirname(current);
+      if (parent === current) break;
+      current = parent;
+    }
+  }
+  for (let index = 0; index < missing.length; index += 1) {
+    const isLeaf = index === missing.length - 1;
+    fs.mkdirSync(missing[index], { mode: isLeaf ? 0o700 : 0o777 });
+  }
+  // The leaf directory was created by this tool specifically for config files.
+  fs.chmodSync(resolved, 0o700);
+}
+
 function writeConfig(filePath, config) {
   const dir = path.dirname(filePath);
   try {
-    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-    // Existing directories may have broader permissions from an older run.
-    fs.chmodSync(dir, 0o700);
+    prepareConfigDirectory(dir);
   } catch (error) {
-    throw new UsageError(`无法准备配置目录 ${dir}（需要 0700 权限）：${error.message}`);
+    throw new UsageError(`无法准备配置目录 ${dir}：${error.message}`);
   }
   const temporary = path.join(dir, `.dsh-trace.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`);
   const body = JSON.stringify(config, null, 2) + "\n";
@@ -367,6 +472,7 @@ function promptRaw(question, hidden) {
 
 async function runInit(args) {
   if (args._.length > 0) throw new UsageError(`未知命令参数：${args._.join(" ")}`);
+  if (args.config !== undefined && !str(args.config)) throw new UsageError("--config 不能为空");
   const configPath = configPathFrom(args.config);
   const existing = readConfig(configPath);
   const env = process.env;
@@ -384,7 +490,8 @@ async function runInit(args) {
   );
   let url = str(args.url) || str(env.HARNESS_EVAL_URL) || configValue(existing, URL_KEYS);
   let token = str(args.token);
-  let projectId = str(args.project ?? args.projectId);
+  const explicitProject = args.project !== undefined;
+  let projectId = explicitProject ? str(args.project) : "";
   let clientId = str(args.clientId);
   let clientSecret = str(args.clientSecret);
 
@@ -418,7 +525,9 @@ async function runInit(args) {
 
   token = str(token);
   if (!token) throw new UsageError("缺少 TRACE_INGEST_TOKEN：请通过环境变量、参数或交互输入提供");
-  projectId = explicitProjectId(str(projectId) || DEFAULT_PROJECT);
+  projectId = explicitProject
+    ? explicitProjectId(projectId)
+    : explicitProjectId(str(projectId) || DEFAULT_PROJECT);
   clientId = str(clientId);
   clientSecret = str(clientSecret);
   registerSecrets(token, clientId, clientSecret);
@@ -453,70 +562,69 @@ async function runInit(args) {
   }
 }
 
-const BOOLEAN_FLAGS = new Set(["all", "local", "dry-run", "json", "help"]);
-
-function parseArgs(argv) {
-  const result = { _: [] };
-  for (let index = 0; index < argv.length; index += 1) {
-    const arg = argv[index];
-    if (arg === "-h" || arg === "--help") {
-      result.help = true;
-      continue;
-    }
-    if (arg === "--") {
-      result._.push(...argv.slice(index + 1));
-      break;
-    }
-    if (arg.startsWith("--")) {
-      let key = arg.slice(2);
-      let value;
-      const equals = key.indexOf("=");
-      if (equals >= 0) {
-        value = key.slice(equals + 1);
-        key = key.slice(0, equals);
-      }
-      if (!key) throw new UsageError("无效参数 --");
-      const camel = key.replace(/-([a-z])/g, (_, letter) => letter.toUpperCase());
-      if (BOOLEAN_FLAGS.has(key)) {
-        if (value !== undefined) throw new UsageError(`参数 --${key} 不需要值`);
-        result[camel] = true;
-        continue;
-      }
-      if (value === undefined) {
-        const next = argv[index + 1];
-        if (next === undefined || next.startsWith("-")) {
-          throw new UsageError(`参数 --${key} 缺少值`);
-        }
-        value = next;
-        index += 1;
-      }
-      result[camel] = value;
-      continue;
-    }
-    if (arg.startsWith("-") && arg.length > 1) throw new UsageError(`未知参数 ${arg}`);
-    result._.push(arg);
-  }
-  return result;
+function optionProperty(name) {
+  return name.replace(/-([a-z])/g, (_, letter) => letter.toUpperCase());
 }
 
-function validateCommandArgs(command, args) {
-  const allowed = COMMAND_FLAGS[command];
-  if (!allowed) throw new UsageError(`未知子命令：${command}（可用：init、sync）`);
-  for (const key of Object.keys(args)) {
-    if (key === "_" || key === "help") continue;
-    if (!allowed.has(key)) {
-      const flag = key.replace(/[A-Z]/g, (letter) => "-" + letter.toLowerCase());
-      throw new UsageError(`未知参数 --${flag}`);
+function parseCli(argv) {
+  if (argv.length === 0) return { help: false, command: null, args: { _: [] } };
+  if (argv[0] === "-h" || argv[0] === "--help") return { help: true };
+  const command = argv[0];
+  if (command.startsWith("-")) throw new UsageError(`未知参数 ${command}`);
+  const spec = COMMAND_OPTIONS[command];
+  if (!spec) throw new UsageError(`未知子命令：${command}（可用：init、sync）`);
+  const args = { _: [] };
+  const seen = new Set();
+  for (let index = 1; index < argv.length; index += 1) {
+    const arg = argv[index];
+    if (arg === "-h" || arg === "--help") return { help: true };
+    if (arg === "--") {
+      args._.push(...argv.slice(index + 1));
+      break;
     }
+    if (!arg.startsWith("--")) {
+      if (arg.startsWith("-") && arg.length > 1) throw new UsageError(`未知参数 ${arg}`);
+      args._.push(arg);
+      continue;
+    }
+    const body = arg.slice(2);
+    if (!body) throw new UsageError("无效参数 --");
+    const equals = body.indexOf("=");
+    const name = equals >= 0 ? body.slice(0, equals) : body;
+    const hasValue = equals >= 0;
+    const attached = hasValue ? body.slice(equals + 1) : undefined;
+    if (!/^[a-z][a-z0-9-]*$/.test(name)) throw new UsageError(`未知参数 --${name}`);
+    if (seen.has(name)) throw new UsageError(`参数 --${name} 重复`);
+    seen.add(name);
+    if (spec.boolean.has(name)) {
+      if (hasValue) throw new UsageError(`参数 --${name} 不需要值`);
+      args[optionProperty(name)] = true;
+      continue;
+    }
+    if (!spec.value.has(name)) throw new UsageError(`未知参数 --${name}`);
+    let value;
+    if (hasValue) {
+      if (attached === "") throw new UsageError(`参数 --${name} 不能为空`);
+      value = attached;
+    } else {
+      const next = argv[index + 1];
+      if (next === undefined || next === "" || next.startsWith("-")) {
+        throw new UsageError(`参数 --${name} 缺少值`);
+      }
+      value = next;
+      index += 1;
+    }
+    args[optionProperty(name)] = value;
   }
+  return { help: false, command, args };
 }
 
 function eventTime(event) {
   const raw = event.time ?? event.timestamp;
-  if (typeof raw === "number" && Number.isFinite(raw)) return raw;
+  if (typeof raw === "number" && Number.isFinite(raw) && raw >= 0) return raw;
   if (typeof raw === "string" && raw.trim()) {
     const parsed = Date.parse(raw);
-    if (Number.isFinite(parsed)) return parsed;
+    if (Number.isFinite(parsed) && parsed >= 0) return parsed;
   }
   return null;
 }
@@ -533,14 +641,46 @@ function modelFromEvent(event) {
   return "";
 }
 
-function eventTurnNumber(event) {
-  const raw = event?.data?.turn ?? event?.turn;
-  if (Number.isInteger(raw) && raw >= 0) return raw;
-  if (typeof raw === "string" && /^\d+$/.test(raw.trim())) {
-    const value = Number(raw.trim());
-    if (Number.isSafeInteger(value) && value >= 0) return value;
+const EVENT_LINES = new WeakMap();
+
+function sessionEventError(event, filePath, detail) {
+  const line = EVENT_LINES.get(event);
+  const where = line === undefined ? "" : `第 ${line} 行`;
+  return new Error(`会话文件${where}${detail}：${filePath}`);
+}
+
+function isPlainObject(value) {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function validateTurnValue(value) {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) return null;
+  return value;
+}
+
+function eventTurnNumber(event, filePath) {
+  const hasDataTurn = isPlainObject(event.data) && Object.hasOwn(event.data, "turn");
+  const hasEventTurn = Object.hasOwn(event, "turn");
+  if (!hasDataTurn && !hasEventTurn) return null;
+  let result = null;
+  if (hasDataTurn) {
+    const value = validateTurnValue(event.data.turn);
+    if (value === null) {
+      throw sessionEventError(event, filePath, "包含非法 turn 编号");
+    }
+    result = value;
   }
-  return null;
+  if (hasEventTurn) {
+    const value = validateTurnValue(event.turn);
+    if (value === null) {
+      throw sessionEventError(event, filePath, "包含非法 turn 编号");
+    }
+    if (result !== null && result !== value) {
+      throw sessionEventError(event, filePath, "包含互相冲突的 turn 编号");
+    }
+    result = value;
+  }
+  return result;
 }
 
 function reasonKindFromEvent(event) {
@@ -574,6 +714,7 @@ function decompressSession(filePath) {
     if (!event || typeof event !== "object" || Array.isArray(event)) {
       throw new Error(`会话文件第 ${index + 1} 行不是有效事件对象：${filePath}`);
     }
+    EVENT_LINES.set(event, index + 1);
     events.push(event);
   }
   return events;
@@ -590,10 +731,16 @@ function parseSession(filePath) {
   const turnsByNumber = new Map();
   const activeTurns = new Set();
   const turnOrder = [];
-  let sequentialTurn = 0;
 
   for (const event of events) {
     const type = event.type;
+    if (typeof type !== "string" || !type.trim()) {
+      throw sessionEventError(event, filePath, "缺少有效的事件类型");
+    }
+    if (Object.hasOwn(event, "data") && !isPlainObject(event.data)) {
+      throw sessionEventError(event, filePath, "的 data 不是有效事件对象");
+    }
+    const explicitTurn = eventTurnNumber(event, filePath);
     if (type === "session") {
       const id = str(event.id) || str(event.data?.id);
       if (id) eventSessionId = id;
@@ -602,17 +749,20 @@ function parseSession(filePath) {
     if (type === "session/title") continue;
 
     if (type === "turn/start") {
-      sequentialTurn += 1;
-      const explicitTurn = eventTurnNumber(event);
-      const turnNumber = explicitTurn !== null ? explicitTurn : sequentialTurn;
+      if (explicitTurn === null) {
+        throw sessionEventError(event, filePath, "的 turn/start 缺少有效的 turn 编号");
+      }
+      const turnNumber = explicitTurn;
       if (turnsByNumber.has(turnNumber)) {
-        throw new Error(`会话包含重复的 turn/start：turn ${turnNumber}`);
+        throw sessionEventError(event, filePath, `包含重复的 turn/start：turn ${turnNumber}`);
       }
       const turn = {
         turn: turnNumber,
         events: [event, ...(pendingEventsByTurn.get(turnNumber) || [])],
         ended: false,
         reasonKind: null,
+        startTime: eventTime(event),
+        endTime: null,
         headerModel: preStartHeaders.get(turnNumber) || "",
         selectionModel: preStartSelections.get(turnNumber) || "",
         inheritedModel: selectionModel,
@@ -629,17 +779,15 @@ function parseSession(filePath) {
     }
 
     if (type === "turn/end") {
-      const explicitTurn = eventTurnNumber(event);
-      let target = null;
-      if (explicitTurn !== null) {
-        const candidate = turnsByNumber.get(explicitTurn);
-        if (candidate && !candidate.ended) target = candidate;
-      } else if (activeTurns.size === 1) {
-        target = activeTurns.values().next().value;
+      if (explicitTurn === null) {
+        throw sessionEventError(event, filePath, "的 turn/end 缺少有效的 turn 编号");
       }
-      if (!target) continue;
+      const candidate = turnsByNumber.get(explicitTurn);
+      if (!candidate || candidate.ended) continue;
+      const target = candidate;
       target.ended = true;
       target.reasonKind = reasonKindFromEvent(event);
+      target.endTime = eventTime(event);
       target.events.push(event);
       activeTurns.delete(target);
       continue;
@@ -648,7 +796,6 @@ function parseSession(filePath) {
     if (type === "request/header") {
       const model = modelFromEvent(event);
       if (!model) continue;
-      const explicitTurn = eventTurnNumber(event);
       if (explicitTurn !== null) {
         const turn = turnsByNumber.get(explicitTurn);
         if (turn && !turn.ended) {
@@ -672,7 +819,6 @@ function parseSession(filePath) {
     if (type === "model/selection") {
       const model = modelFromEvent(event);
       if (!model) continue;
-      const explicitTurn = eventTurnNumber(event);
       if (explicitTurn !== null) {
         const turn = turnsByNumber.get(explicitTurn);
         if (turn && !turn.ended) {
@@ -692,7 +838,6 @@ function parseSession(filePath) {
       continue;
     }
 
-    const explicitTurn = eventTurnNumber(event);
     if (explicitTurn !== null) {
       const turn = turnsByNumber.get(explicitTurn);
       if (turn && !turn.ended) turn.events.push(event);
@@ -710,14 +855,7 @@ function parseSession(filePath) {
 
   const directoryId = path.basename(path.dirname(path.resolve(filePath)));
   const sessionId = eventSessionId || directoryId || "session";
-  const turns = turnOrder.filter((turn) => turn.ended).map((turn) => {
-    let endTime = null;
-    for (const event of turn.events) {
-      const tm = eventTime(event);
-      if (tm !== null) endTime = tm;
-    }
-    return { ...turn, endTime };
-  });
+  const turns = turnOrder.filter((turn) => turn.ended);
   return {
     sessionId,
     model: selectionModel,
@@ -725,10 +863,16 @@ function parseSession(filePath) {
   };
 }
 
+const COMPLETED_REASONS = new Set(["completed", "complete", "success", "successful", "ok", "done"]);
+const INTERRUPTED_REASONS = new Set([
+  "interrupted", "interrupt", "cancelled", "canceled", "cancel",
+  "aborted", "abort", "stopped", "stop",
+]);
+
 function mapState(kind) {
-  const value = String(kind || "").toLowerCase();
-  if (/^(completed?|success(ful)?|ok|done)$/.test(value)) return "completed";
-  if (/interrupt|cancel|abort|stop/.test(value)) return "interrupted";
+  const value = typeof kind === "string" ? kind.trim().toLowerCase() : "";
+  if (COMPLETED_REASONS.has(value)) return "completed";
+  if (INTERRUPTED_REASONS.has(value)) return "interrupted";
   return "failed";
 }
 
@@ -748,6 +892,9 @@ function exportTurn(session, turn, options) {
       const data = event.data && typeof event.data === "object" ? event.data : {};
       const callId = str(data.callId) || str(event.callId);
       const rawName = str(data.name) || str(event.name) || "unknown";
+      if (hasUnpairedSurrogate(rawName)) {
+        throw new Error("工具名称包含无效的 Unicode 字符");
+      }
       const step = { stage: "Tool", name: clip(rawName, MAX_STEP_NAME), status: "ok" };
       calls.push({ callId, step });
       steps.push(step);
@@ -779,16 +926,10 @@ function exportTurn(session, turn, options) {
     throw new Error("Token 总数超出安全整数范围");
   }
 
-  let firstTime = null;
-  let lastTime = null;
-  for (const event of turn.events) {
-    const tm = eventTime(event);
-    if (tm === null) continue;
-    if (firstTime === null) firstTime = tm;
-    lastTime = tm;
-  }
-  const durationMs = firstTime !== null && lastTime !== null
-    ? Math.max(0, Math.round(lastTime - firstTime))
+  const startTime = Number.isFinite(turn.startTime) ? turn.startTime : null;
+  const endTime = Number.isFinite(turn.endTime) ? turn.endTime : null;
+  const durationMs = startTime !== null && endTime !== null && endTime >= startTime
+    ? Math.round(endTime - startTime)
     : undefined;
   if (durationMs !== undefined && !Number.isSafeInteger(durationMs)) {
     throw new Error("耗时超出安全整数范围");
@@ -806,6 +947,11 @@ function exportTurn(session, turn, options) {
   }
   const state = mapState(turn.reasonKind);
   const title = clip(cleanTitle(`DeepSeek Harness · ${caseId} · turn ${turn.turn}`), MAX_TEXT);
+  for (const [label, text] of [["caseId", caseId], ["version", version], ["title", title], ["runId", runId]]) {
+    if (hasUnpairedSurrogate(text)) {
+      throw new Error(`${label} 包含无效的 Unicode 字符`);
+    }
+  }
 
   const run = {
     schema: "agent-run/v1",
@@ -827,7 +973,7 @@ function exportTurn(session, turn, options) {
     title,
     tokens,
     durationMs,
-    endTime: lastTime,
+    endTime,
   };
 }
 
@@ -933,6 +1079,9 @@ function validateContextFile(filePath) {
     if (typeof value !== "string" || !value.trim()) {
       throw new UsageError(`--context 的 ${field} 必须是非空字符串`);
     }
+    if (hasUnpairedSurrogate(value)) {
+      throw new UsageError(`--context 的 ${field} 包含无效的 Unicode 字符`);
+    }
     if (value.length > MAX_CONTEXT) {
       throw new UsageError(`--context 的 ${field} 不能超过 ${MAX_CONTEXT} 个字符（按服务端 JS 长度校验）`);
     }
@@ -960,6 +1109,67 @@ function makeItem(exported, status, extras = {}) {
   return item;
 }
 
+const EXPORT_STAGES = new Set(["意图", "规划", "Skill", "Tool", "聚合", "验证"]);
+
+function validateExportForCollection(exported, options) {
+  const fail = (message) => { throw new Error(message); };
+  const checkText = (value, label, maximum = MAX_TEXT) => {
+    if (typeof value !== "string" || !value.trim()) fail(`${label} 不能为空`);
+    if (hasUnpairedSurrogate(value)) fail(`${label} 包含无效的 Unicode 字符`);
+    if (value.length > maximum) {
+      fail(`${label} 不能超过 ${maximum} 个字符（按服务端 JS 长度校验）`);
+    }
+    return value;
+  };
+  const run = exported && exported.run;
+  if (!isPlainObject(run)) fail("无效的导出结果");
+  checkText(run.source, "source");
+  checkText(run.runId, "runId");
+  if (!["completed", "failed", "interrupted"].includes(run.state)) fail("无效的运行状态");
+  if (!Array.isArray(run.steps) || run.steps.length > 5000) fail("steps 需要包含 0–5000 个步骤");
+  for (const step of run.steps) {
+    if (!isPlainObject(step)) fail("无效步骤对象");
+    if (!EXPORT_STAGES.has(step.stage)) fail("无效阶段");
+    if (!["ok", "error", "warning"].includes(step.status)) fail("无效步骤状态");
+    checkText(step.name, "steps.name", MAX_STEP_NAME);
+  }
+  if (run.tokens !== undefined &&
+      (typeof run.tokens !== "number" || !Number.isSafeInteger(run.tokens) || run.tokens < 0)) {
+    fail("无效字段 tokens");
+  }
+  if (run.durationMs !== undefined &&
+      (typeof run.durationMs !== "number" || !Number.isSafeInteger(run.durationMs) || run.durationMs < 0)) {
+    fail("无效字段 durationMs");
+  }
+  checkText(options.projectId, "projectId");
+  checkText(exported.caseId, "caseId");
+  checkText(exported.version, "version");
+  checkText(exported.title, "title");
+  const record = {
+    source: run.source,
+    runId: run.runId,
+    state: run.state,
+    steps: run.steps,
+    schema: "harness.local-run/v1",
+    projectId: options.projectId,
+    caseId: exported.caseId,
+    version: exported.version,
+    title: exported.title,
+  };
+  if (run.tokens !== undefined) record.tokens = run.tokens;
+  if (run.durationMs !== undefined) record.durationMs = run.durationMs;
+  if (options.context) {
+    for (const field of ["inputSummary", "outputSummary"]) {
+      if (!Object.hasOwn(options.context, field)) continue;
+      checkText(options.context[field], `--context 的 ${field}`, MAX_CONTEXT);
+      record[field] = options.context[field];
+    }
+  }
+  if (Buffer.byteLength(JSON.stringify(record) + "\n", "utf8") > 5 * 1024 * 1024) {
+    fail("输出超过 5 MiB");
+  }
+}
+
 function childError(result, fallback) {
   if (result.error) return redactSecrets(result.error.message);
   const stderr = (result.stderr || "").trim();
@@ -977,7 +1187,7 @@ function runSync(args) {
   if (args.config !== undefined && !str(args.config)) throw new UsageError("--config 不能为空");
   const configPath = configPathFrom(args.config);
   const fileConfig = readConfig(configPath);
-  const projectOverride = args.project ?? args.projectId;
+  const projectOverride = args.project;
   const effective = resolveEffectiveConfig(fileConfig, projectOverride);
   registerSecrets(
     effective.token,
@@ -990,7 +1200,11 @@ function runSync(args) {
     str(process.env.CF_ACCESS_CLIENT_ID),
     str(process.env.CF_ACCESS_CLIENT_SECRET),
   );
-  const projectId = explicitProjectId(effective.projectId || DEFAULT_PROJECT);
+  const projectId = explicitProjectId(
+    args.project !== undefined
+      ? effective.projectId
+      : (effective.projectId || DEFAULT_PROJECT),
+  );
   const local = Boolean(args.local);
   const dryRun = Boolean(args.dryRun);
   const json = Boolean(args.json);
@@ -1001,11 +1215,12 @@ function runSync(args) {
   const contextFile = args.context !== undefined
     ? path.resolve(expandHome(str(args.context)))
     : undefined;
-  if (contextFile) validateContextFile(contextFile);
+  const contextData = contextFile ? validateContextFile(contextFile) : undefined;
   if (args.sessionsRoot !== undefined && !str(args.sessionsRoot)) {
     throw new UsageError("--sessions-root 不能为空");
   }
   if (args.outbox !== undefined && !str(args.outbox)) throw new UsageError("--outbox 不能为空");
+  if (args.session !== undefined && !str(args.session)) throw new UsageError("--session 不能为空");
   const outbox = path.resolve(expandHome(str(args.outbox) || path.join(homeDir(), "HarnessEvalInbox", projectId)));
   const root = sessionsRootFrom(args.sessionsRoot);
 
@@ -1056,18 +1271,16 @@ function runSync(args) {
       if (!json) process.stderr.write(`[失败] ${item.sessionId}：${item.error}\n`);
       continue;
     }
-    let mtimeMs = 0;
-    try { mtimeMs = fs.statSync(file).mtimeMs; } catch { /* ignore */ }
 
     for (const turn of session.turns) {
-      const endTime = turn.endTime ?? mtimeMs;
-      if (since !== null && endTime < since) {
+      if (since !== null && (turn.endTime === null || turn.endTime < since)) {
         skipped += 1;
         continue;
       }
       let exported;
       try {
         exported = exportTurn(session, turn, { caseOverride, versionOverride });
+        if (dryRun) validateExportForCollection(exported, { projectId, context: contextData });
       } catch (error) {
         failed += 1;
         const message = redactSecrets(error.message);
@@ -1199,29 +1412,31 @@ function runSync(args) {
 }
 
 async function main() {
-  let args;
+  registerSecrets(
+    str(process.env.TRACE_INGEST_TOKEN),
+    str(process.env.CF_ACCESS_CLIENT_ID),
+    str(process.env.CF_ACCESS_CLIENT_SECRET),
+  );
+  let parsed;
   try {
-    args = parseArgs(process.argv.slice(2));
+    parsed = parseCli(process.argv.slice(2));
   } catch (error) {
     process.stderr.write(`dsh-trace: ${redactSecrets(error.message)}\n`);
     process.exitCode = 2;
     return;
   }
-  if (args.help) {
+  if (parsed.help) {
     process.stdout.write(USAGE);
     return;
   }
-  if (args._.length === 0) {
+  if (!parsed.command) {
     process.stderr.write(USAGE);
     process.exitCode = 2;
     return;
   }
-  const command = args._[0];
-  const rest = { ...args, _: args._.slice(1) };
   try {
-    validateCommandArgs(command, rest);
-    if (command === "init") await runInit(rest);
-    else if (command === "sync") runSync(rest);
+    if (parsed.command === "init") await runInit(parsed.args);
+    else if (parsed.command === "sync") runSync(parsed.args);
   } catch (error) {
     process.stderr.write(`dsh-trace: ${redactSecrets(error.message)}\n`);
     process.exitCode = error instanceof UsageError ? 2 : 1;

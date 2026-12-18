@@ -84,11 +84,13 @@ with tempfile.TemporaryDirectory() as tmp:
     row=next(r for r in rows if r["origin"]["source"]=="hermes" and r["origin"]["runId"]==first["runId"])
     assert row["success"] is None and not row["inDataset"]
     row.update(note="human label",inDataset=True,success=True)
+    dsh_row.update(note="dsh human label",inDataset=True,success=False)
     assert api("PUT","/api/workspace",ui,saved)[0]==200
     assert api("POST",route,agent,first)[1]["status"]=="duplicate"
     dsh_replay=json.loads(subprocess.check_output(["node","tools/dsh-trace.mjs","sync","--session",str(session_file),"--project",project,"--outbox",tmp,"--json"],env=dsh_env,text=True))
     assert dsh_replay["ok"] is True and all(item["status"]=="duplicate" for item in dsh_replay["items"]),dsh_replay
     final=api("GET","/api/workspace",ui)[1]
     assert final["revision"]==11 and any(r["note"]=="human label" for r in final["data"]["projects"][0]["rows"])
-    assert any(r["origin"]["source"]=="deepseek-harness" and r["origin"]["runId"]=="sess-e2e-turn-1" for r in final["data"]["projects"][0]["rows"])
+    final_dsh_row=next(r for r in final["data"]["projects"][0]["rows"] if r["origin"]["source"]=="deepseek-harness" and r["origin"]["runId"]=="sess-e2e-turn-1")
+    assert final_dsh_row["note"]=="dsh human label" and final_dsh_row["inDataset"] is True and final_dsh_row["success"] is False,final_dsh_row
 print("PASS 4 CLI adapters + DSH zstd sync end-to-end, real API/PG receipts, replay, conflict, isolation, concurrency, stale UI writes, annotation preservation.")

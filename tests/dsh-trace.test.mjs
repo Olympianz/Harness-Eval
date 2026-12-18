@@ -600,10 +600,15 @@ test("unknown flags, missing values, and invalid combinations fail closed withou
       TRACE_INGEST_TOKEN: "strict-token-secret",
       PROJECT_ID: "proj-strict",
     };
+    const outVariant = path.join(home, "out-variant");
+    const outEmptyProject = path.join(home, "out-empty-project");
+    const outDuplicate = path.join(home, "out-duplicate");
     const badCases = [
       ["sync", "--sesion", sessionFile, "--outbox", path.join(home, "out-strict"), "--json"],
       ["sync", "--session"],
       ["sync", "--session", "--local"],
+      ["sync", "--session", "", "--local"],
+      ["sync", "--session=", "--local"],
       ["sync", "--all", "--session", sessionFile, "--local", "--outbox", path.join(home, "out-mutual"), "--json"],
       ["sync", "--project"],
       ["sync", "--dry-run=1"],
@@ -611,22 +616,51 @@ test("unknown flags, missing values, and invalid combinations fail closed withou
       ["sync", "--unknown-flag", "x", "--local"],
       ["sync", "--lcoal", "--local"],
       ["sync", "--sesion=foo", "--local"],
+      ["sync", "--session", sessionFile, "--dry-run", "--dryRun=", "--outbox", outVariant, "--json"],
+      ["sync", "--session", sessionFile, "--dry-run", "--dryRun=false", "--outbox", outVariant, "--json"],
+      ["sync", "--session", sessionFile, "--dry-run", "--dryRun=0", "--outbox", outVariant, "--json"],
+      ["sync", "--session", sessionFile, "--dry-run", "--dryRun", "false", "--outbox", outVariant, "--json"],
+      ["sync", "--session", sessionFile, "--dry-run", "--dry-run", "--outbox", outVariant, "--json"],
+      ["sync", "--session", sessionFile, "--local", "--local", "--outbox", outVariant, "--json"],
+      ["sync", "--session", sessionFile, "--local", "--dry_run", "--outbox", outVariant, "--json"],
+      ["sync", "--session", sessionFile, "--local=1", "--outbox", outVariant, "--json"],
+      ["sync", "--session", sessionFile, "--json=1", "--outbox", outVariant, "--json"],
+      ["sync", "--all=false", "--outbox", outVariant, "--json"],
+      ["sync", "--session", sessionFile, "--project=", "--dry-run", "--outbox", outVariant, "--json"],
+      ["sync", "--session", sessionFile, "--project=", "--outbox", outEmptyProject, "--json"],
+      ["sync", "--session", sessionFile, "--project", "", "--outbox", outEmptyProject, "--json"],
+      ["sync", "--session", sessionFile, "--project", "proj-strict", "--project", "other", "--outbox", outDuplicate, "--json"],
+      ["sync", "--session", sessionFile, "--projectId", "proj-strict", "--local"],
+      ["sync", "--session", sessionFile, "--dry-run", "--", "--local"],
     ];
     for (const args of badCases) {
       const result = await runToolAsync(args, { home, env });
       assert.equal(result.status, 2, `args=${args.join(" ")} stderr=${result.stderr}`);
       assert.ok(result.stderr.trim().length > 0);
     }
-    const initBad = runTool(["init", "--toke", "strict-token-secret"], {
-      home,
-      env: { HARNESS_EVAL_URL: "https://eval.example.test", PROJECT_ID: "proj-strict" },
-    });
-    assert.equal(initBad.status, 2);
-    assert.match(initBad.stderr, /未知参数/);
+    const initBadCases = [
+      ["init", "--toke", "strict-token-secret"],
+      ["init", "--project="],
+      ["init", "--client-id="],
+      ["init", "--url", "https://a.example.test", "--url", "https://b.example.test"],
+      ["init", "--json=1"],
+    ];
+    for (const args of initBadCases) {
+      const initBad = runTool(args, {
+        home,
+        env: { HARNESS_EVAL_URL: "https://eval.example.test", PROJECT_ID: "proj-strict" },
+      });
+      assert.equal(initBad.status, 2, `args=${args.join(" ")} stderr=${initBad.stderr}`);
+      assert.ok(initBad.stderr.trim().length > 0);
+    }
     assert.equal(fs.existsSync(path.join(home, ".config", "harness-eval", "dsh-trace.json")), false);
     assert.equal(server.requests.length, 0);
     assert.equal(fs.existsSync(path.join(home, "out-strict")), false);
     assert.equal(fs.existsSync(path.join(home, "out-mutual")), false);
+    assert.equal(fs.existsSync(outVariant), false);
+    assert.equal(fs.existsSync(outEmptyProject), false);
+    assert.equal(fs.existsSync(outDuplicate), false);
+    assert.equal(fs.existsSync(path.join(home, "HarnessEvalInbox")), false);
   } finally {
     await server.close();
   }
@@ -675,6 +709,23 @@ test("--local and --dry-run never make network requests even with credentials co
     assert.equal(bothSummary.local, true);
     assert.equal(fs.existsSync(bothOut), false);
     assert.equal(server.requests.length, 0);
+
+    for (const extra of [["--dryRun="], ["--dryRun=false"], ["--dry-run"], ["--dry-run=false"], ["--local=1"]]) {
+      const args = ["sync", "--session", sessionFile, "--dry-run", ...extra, "--outbox", bothOut, "--json"];
+      const rejected = await runToolAsync(args, { home, env });
+      assert.equal(rejected.status, 2, `args=${args.join(" ")} stderr=${rejected.stderr}`);
+    }
+    const localThenDryVariant = await runToolAsync([
+      "sync", "--session", sessionFile, "--local", "--dryRun=", "--outbox", bothOut, "--json",
+    ], { home, env });
+    assert.equal(localThenDryVariant.status, 2, localThenDryVariant.stderr);
+    const emptyProject = await runToolAsync([
+      "sync", "--session", sessionFile, "--project=", "--outbox", bothOut, "--json",
+    ], { home, env });
+    assert.equal(emptyProject.status, 2, emptyProject.stderr);
+    assert.equal(server.requests.length, 0);
+    assert.equal(fs.existsSync(bothOut), false);
+    assert.equal(fs.existsSync(path.join(home, "HarnessEvalInbox")), false);
   } finally {
     await server.close();
   }
@@ -733,11 +784,19 @@ test("server errors and receipts redact tokens and Cloudflare secrets from termi
       sendJson(res, 400, { error: `rejected ${token} / ${accessId} / ${accessSecret}` });
       return;
     }
+    const nestedReceipt = JSON.stringify({ authorization: `Bearer ${token}`, secret: accessSecret });
     sendJson(res, 201, {
       status: "created",
       id: `receipt-${token}-${accessSecret}`,
       revision: 1,
+      [token]: accessSecret,
+      [`key-${accessSecret}`]: `value-${token}`,
       echo: { authorization: `Bearer ${token}`, secret: accessSecret, client: accessId },
+      nested: {
+        [accessId]: `Bearer ${token}`,
+        detail: JSON.stringify(nestedReceipt),
+        list: [{ [`${token}-key`]: `v-${accessSecret}` }],
+      },
     });
   });
   try {
@@ -778,6 +837,149 @@ test("server errors and receipts redact tokens and Cloudflare secrets from termi
       for (const marker of [token, accessId, accessSecret]) {
         assert.equal(JSON.stringify(item.receipt).includes(marker), false);
       }
+    }
+  } finally {
+    await server.close();
+  }
+});
+
+test("receipt keys, escaped credentials, and uncertain server errors never echo secrets", async () => {
+  const home = tempDir();
+  const sessionFile = writeSession(home + "/.dsh", "workspace-a", "sess-redact-deep", syntheticSessionEvents({ sessionId: "sess-redact-deep" }));
+  const token = 'tok"quote\\slash-marker';
+  const accessId = "cf-client-id-marker";
+  const accessSecret = 'cf"secret\\marker';
+  function escapedForms(value) {
+    const forms = new Set();
+    let current = value;
+    for (let depth = 0; depth < 6; depth += 1) {
+      forms.add(current);
+      const next = JSON.stringify(current).slice(1, -1);
+      if (next === current) break;
+      current = next;
+    }
+    return [...forms];
+  }
+  const forbidden = [...new Set([
+    ...escapedForms(token),
+    ...escapedForms(accessId),
+    ...escapedForms(accessSecret),
+  ])];
+  let mode = "double-error";
+  const server = await startServer((entry, res) => {
+    if (mode === "double-error") {
+      const inner = JSON.stringify({ message: `leaked ${token}`, secret: accessSecret });
+      sendJson(res, 400, { error: JSON.stringify(inner) });
+      return;
+    }
+    if (mode === "object-error") {
+      sendJson(res, 400, {
+        error: { [token]: token, nested: [`Bearer ${token}`, { [accessSecret]: accessSecret }] },
+      });
+      return;
+    }
+    if (mode === "plain-error") {
+      res.writeHead(400, { "Content-Type": "text/plain" });
+      res.end(`RAW_RESPONSE_BODY ${token} ${accessSecret}`);
+      return;
+    }
+    const nested = JSON.stringify({
+      [token]: `Bearer ${token}`,
+      payload: { [accessSecret]: `v-${accessSecret}` },
+    });
+    sendJson(res, 201, {
+      status: "created",
+      id: `id-${token}-${accessSecret}`,
+      revision: 1,
+      [token]: accessSecret,
+      [`key-${accessSecret}`]: `value-${token}`,
+      nested: { [accessId]: `Bearer ${token}`, detail: JSON.stringify(nested), again: nested },
+      list: [`x-${token}`, { [`${accessSecret}-k`]: `v-${accessSecret}` }],
+    });
+  });
+  try {
+    const env = {
+      HARNESS_EVAL_URL: server.url,
+      TRACE_INGEST_TOKEN: token,
+      PROJECT_ID: "proj-redact-deep",
+      CF_ACCESS_CLIENT_ID: accessId,
+      CF_ACCESS_CLIENT_SECRET: accessSecret,
+    };
+    const outbox = path.join(home, "out-redact-deep");
+    for (const [nextMode, JSONargs] of [
+      ["double-error", ["--json"]],
+      ["double-error", []],
+      ["object-error", ["--json"]],
+      ["plain-error", ["--json"]],
+    ]) {
+      mode = nextMode;
+      const result = await runToolAsync([
+        "sync", "--session", sessionFile, "--project", "proj-redact-deep",
+        "--outbox", outbox, ...JSONargs,
+      ], { home, env });
+      assert.equal(result.status, 1, result.stderr);
+      const text = result.stdout + result.stderr;
+      for (const form of forbidden) {
+        assert.equal(text.includes(form), false, `leaked ${nextMode} form: ${form}`);
+      }
+      assert.equal(text.includes("RAW_RESPONSE_BODY"), false);
+      if (nextMode === "object-error" || nextMode === "plain-error") {
+        assert.equal(text.includes("HTTP 400"), true);
+        assert.equal(text.includes("leaked"), false);
+      }
+      if (JSONargs.length) {
+        const summary = JSON.parse(result.stdout);
+        assert.equal(summary.failed, 3);
+        for (const item of summary.items) {
+          assert.equal(forbidden.some((form) => JSON.stringify(item).includes(form)), false);
+        }
+      }
+    }
+
+    mode = "success";
+    const ok = await runToolAsync([
+      "sync", "--session", sessionFile, "--project", "proj-redact-deep",
+      "--outbox", outbox, "--json",
+    ], { home, env });
+    assert.equal(ok.status, 0, ok.stderr);
+    const okText = ok.stdout + ok.stderr;
+    for (const form of forbidden) assert.equal(okText.includes(form), false, `leaked receipt form: ${form}`);
+    assert.equal(okText.includes("RAW_RESPONSE_BODY"), false);
+    const okSummary = JSON.parse(ok.stdout);
+    assert.equal(okSummary.failed, 0);
+    assert.equal(okSummary.exported, 3);
+    for (const item of okSummary.items) {
+      assert.equal(item.status, "created");
+      assert.match(JSON.stringify(item.receipt), /\[REDACTED\]/);
+      for (const form of forbidden) {
+        assert.equal(JSON.stringify(item.receipt).includes(form), false);
+      }
+    }
+
+    const traceFile = okSummary.items[0].file;
+    const direct = await new Promise((resolve, reject) => {
+      const child = spawn(PYTHON, [PUSH, traceFile, "--url", server.url], {
+        env: baseEnv(home, {
+          TRACE_INGEST_TOKEN: token,
+          HARNESS_EVAL_URL: server.url,
+          CF_ACCESS_CLIENT_ID: accessId,
+          CF_ACCESS_CLIENT_SECRET: accessSecret,
+        }),
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      let stdout = "";
+      let stderr = "";
+      child.stdout.setEncoding("utf8");
+      child.stderr.setEncoding("utf8");
+      child.stdout.on("data", (chunk) => { stdout += chunk; });
+      child.stderr.on("data", (chunk) => { stderr += chunk; });
+      child.on("error", reject);
+      child.on("close", (status, signal) => resolve({ status, signal, stdout, stderr }));
+    });
+    assert.equal(direct.status, 0, direct.stderr);
+    assert.match(direct.stdout, /\[REDACTED\]/);
+    for (const form of forbidden) {
+      assert.equal(direct.stdout.includes(form), false, `direct push leaked form: ${form}`);
     }
   } finally {
     await server.close();
@@ -981,6 +1183,35 @@ test("init corrects existing config directory permissions to 0700", () => {
   assert.equal(result.stdout.includes("mode-token-marker"), false);
 });
 
+test("custom config paths never change shared directory permissions", () => {
+  const home = tempDir();
+  const sharedDir = path.join(home, "shared-config-dir");
+  fs.mkdirSync(sharedDir);
+  fs.chmodSync(sharedDir, 0o755);
+  const sharedConfig = path.join(sharedDir, "dsh-trace.json");
+  const initEnv = {
+    HARNESS_EVAL_URL: "https://eval.example.test",
+    TRACE_INGEST_TOKEN: "custom-config-token-marker",
+    PROJECT_ID: "default",
+  };
+  const shared = runTool(["init", "--config", sharedConfig], { home, env: initEnv });
+  assert.equal(shared.status, 0, shared.stderr);
+  assert.equal(fs.statSync(sharedDir).mode & 0o777, 0o755);
+  assert.equal(fs.statSync(sharedConfig).mode & 0o777, 0o600);
+  assert.equal(shared.stdout.includes("custom-config-token-marker"), false);
+
+  const existingParent = path.join(home, "existing-parent");
+  fs.mkdirSync(existingParent);
+  fs.chmodSync(existingParent, 0o755);
+  const nestedDir = path.join(existingParent, "private-config");
+  const nestedConfig = path.join(nestedDir, "dsh-trace.json");
+  const nested = runTool(["init", "--config", nestedConfig], { home, env: initEnv });
+  assert.equal(nested.status, 0, nested.stderr);
+  assert.equal(fs.statSync(existingParent).mode & 0o777, 0o755);
+  assert.equal(fs.statSync(nestedDir).mode & 0o777, 0o700);
+  assert.equal(fs.statSync(nestedConfig).mode & 0o777, 0o600);
+});
+
 test("appending turns or changing title/model keeps finished traces stable and avoids HTTP 409", async () => {
   const home = tempDir();
   const sessionFile = writeSession(home + "/.dsh", "workspace-a", "sess-stable", stableBaseEvents());
@@ -1151,7 +1382,7 @@ test("interleaved turns are filtered strictly by turn number", () => {
   assert.equal(JSON.stringify(second).includes("first_tool"), false);
 });
 
-test("duplicate tool ids, missing timestamps, and abnormal turn/end values stay deterministic", () => {
+test("duplicate tool ids, missing timestamps, and abnormal turn/end values stay conservative and deterministic", () => {
   const home = tempDir();
   const events = [
     { type: "session", version: 4, id: "sess-edge", createdAt: 900, cwd: "/tmp/synthetic", isSeeded: false, delegationDepth: 0 },
@@ -1176,6 +1407,16 @@ test("duplicate tool ids, missing timestamps, and abnormal turn/end values stay 
     // Turn 4: mismatched turn/end must not close this turn.
     { type: "turn/start", seq: 16, time: 4000, data: { turn: 4 } },
     { type: "turn/end", seq: 17, time: 4100, data: { turn: 99, reason: { kind: "completed" } } },
+    // Turn 5: unknown reason containing a known word must fail conservatively.
+    { type: "turn/start", seq: 18, time: 5000, data: { turn: 5 } },
+    { type: "turn/end", seq: 19, time: 5200, data: { turn: 5, reason: { kind: "stopped_by_policy" } } },
+    // Turn 6: non-string reason kind must fail conservatively.
+    { type: "turn/start", seq: 20, time: 6000, data: { turn: 6 } },
+    { type: "turn/end", seq: 21, time: 6100, data: { turn: 6, reason: { kind: 42 } } },
+    // Turn 7: missing turn/end timestamp -> duration omitted and --since skips it.
+    { type: "turn/start", seq: 22, time: 7000, data: { turn: 7 } },
+    assistantMessage(23, 7100, 7, 3),
+    { type: "turn/end", seq: 24, data: { turn: 7, reason: { kind: "completed" } } },
   ];
   const sessionFile = writeSession(home + "/.dsh", "workspace-a", "sess-edge", events);
   const outbox = path.join(home, "out-edge");
@@ -1184,12 +1425,15 @@ test("duplicate tool ids, missing timestamps, and abnormal turn/end values stay 
   ], { home });
   assert.equal(result.status, 0, result.stderr);
   const traces = new Map(readTraces(outbox).map((trace) => [trace.runId, trace]));
-  assert.deepEqual([...traces.keys()].sort(), ["sess-edge-turn-1", "sess-edge-turn-2", "sess-edge-turn-3"]);
+  assert.deepEqual([...traces.keys()].sort(), [
+    "sess-edge-turn-1", "sess-edge-turn-2", "sess-edge-turn-3",
+    "sess-edge-turn-5", "sess-edge-turn-6", "sess-edge-turn-7",
+  ]);
   assert.equal(traces.has("sess-edge-turn-4"), false);
   const first = traces.get("sess-edge-turn-1");
   assert.equal(first.state, "completed");
   assert.equal(first.tokens, 5);
-  assert.equal(first.durationMs, 100);
+  assert.equal("durationMs" in first, false);
   assert.deepEqual(first.steps, [
     { stage: "Tool", name: "first", status: "ok" },
     { stage: "Tool", name: "second", status: "error" },
@@ -1201,6 +1445,147 @@ test("duplicate tool ids, missing timestamps, and abnormal turn/end values stay 
   const third = traces.get("sess-edge-turn-3");
   assert.equal(third.state, "failed");
   assert.equal(third.durationMs, 500);
+  const fifth = traces.get("sess-edge-turn-5");
+  assert.equal(fifth.state, "failed");
+  assert.equal(fifth.durationMs, 200);
+  const sixth = traces.get("sess-edge-turn-6");
+  assert.equal(sixth.state, "failed");
+  assert.equal(sixth.durationMs, 100);
+  const seventh = traces.get("sess-edge-turn-7");
+  assert.equal(seventh.state, "completed");
+  assert.equal(seventh.tokens, 3);
+  assert.equal("durationMs" in seventh, false);
+
+  const sinceDry = runTool([
+    "sync", "--session", sessionFile, "--project", "proj-edge", "--outbox", path.join(home, "out-edge-since"),
+    "--dry-run", "--since", "1970-01-01T00:00:00.000Z", "--json",
+  ], { home });
+  assert.equal(sinceDry.status, 0, sinceDry.stderr);
+  const sinceSummary = JSON.parse(sinceDry.stdout);
+  assert.equal(sinceSummary.skipped, 2);
+  assert.equal(sinceSummary.exported, 4);
+  assert.deepEqual(sinceSummary.items.map((item) => item.runId), [
+    "sess-edge-turn-1", "sess-edge-turn-3", "sess-edge-turn-5", "sess-edge-turn-6",
+  ]);
+  assert.equal("durationMs" in sinceSummary.items.find((item) => item.runId === "sess-edge-turn-1"), false);
+});
+
+test("invalid turn numbers and malformed events reject the whole session without polluted traces", () => {
+  const home = tempDir();
+  const baseSession = {
+    type: "session", version: 4, id: "sess-bad-turn", createdAt: 900,
+    cwd: "/tmp/synthetic", isSeeded: false, delegationDepth: 0,
+  };
+  const selection = { type: "model/selection", seq: 1, time: 900, data: { provider: "deepseek", model: "model-bad" } };
+  const cases = [
+    {
+      name: "invalid-turn-start",
+      events: [
+        { ...baseSession, id: "sess-bad-start" },
+        selection,
+        { type: "turn/start", seq: 2, time: 1000, data: { turn: 1 } },
+        assistantMessage(3, 1100, 1, 2),
+        { type: "turn/start", seq: 4, time: 2000, data: { turn: "2x-SECRET_TURN_MARKER" } },
+        assistantMessage(5, 2100, 1, 99),
+        { type: "turn/end", seq: 6, time: 2200, data: { turn: 1, reason: { kind: "completed" } } },
+      ],
+      pattern: /非法 turn 编号/,
+    },
+    {
+      name: "missing-turn-start-number",
+      events: [
+        { ...baseSession, id: "sess-bad-start-missing" },
+        selection,
+        { type: "turn/start", seq: 2, time: 1000, data: {} },
+        assistantMessage(3, 1100, 1, 2),
+        { type: "turn/end", seq: 4, time: 1200, data: { turn: 1, reason: { kind: "completed" } } },
+      ],
+      pattern: /缺少有效的 turn 编号/,
+    },
+    {
+      name: "invalid-turn-end",
+      events: [
+        { ...baseSession, id: "sess-bad-end" },
+        selection,
+        { type: "turn/start", seq: 2, time: 1000, data: { turn: 1 } },
+        assistantMessage(3, 1100, 1, 7),
+        { type: "turn/end", seq: 4, time: 1200, data: { turn: null, reason: { kind: "completed" } } },
+      ],
+      pattern: /非法 turn 编号/,
+    },
+    {
+      name: "missing-turn-end-number",
+      events: [
+        { ...baseSession, id: "sess-bad-end-missing" },
+        selection,
+        { type: "turn/start", seq: 2, time: 1000, data: { turn: 1 } },
+        assistantMessage(3, 1100, 1, 7),
+        { type: "turn/end", seq: 4, time: 1200, data: { reason: { kind: "completed" } } },
+      ],
+      pattern: /缺少有效的 turn 编号/,
+    },
+    {
+      name: "invalid-turn-on-message",
+      events: [
+        { ...baseSession, id: "sess-bad-message-turn" },
+        selection,
+        { type: "turn/start", seq: 2, time: 1000, data: { turn: 1 } },
+        assistantMessage(3, 1100, 1, 2),
+        {
+          type: "assistant/message",
+          seq: 4,
+          time: 1200,
+          data: {
+            turn: 1.5,
+            step: 1,
+            message: { role: "assistant", content: [], source: { kind: "model" }, id: "a4" },
+            usage: { totalTokens: 99 },
+          },
+        },
+        { type: "turn/end", seq: 5, time: 1300, data: { turn: 1, reason: { kind: "completed" } } },
+      ],
+      pattern: /非法 turn 编号/,
+    },
+    {
+      name: "malformed-event-data",
+      events: [
+        { ...baseSession, id: "sess-bad-data" },
+        selection,
+        { type: "turn/start", seq: 2, time: 1000, data: { turn: 1 } },
+        { type: "tool/call", seq: 3, time: 1100, data: "SECRET_EVENT_DATA_MARKER" },
+        { type: "turn/end", seq: 4, time: 1200, data: { turn: 1, reason: { kind: "completed" } } },
+      ],
+      pattern: /data 不是有效事件对象/,
+    },
+    {
+      name: "missing-event-type",
+      events: [
+        { ...baseSession, id: "sess-missing-type" },
+        { seq: 2, time: 950 },
+        { type: "turn/start", seq: 3, time: 1000, data: { turn: 1 } },
+        { type: "turn/end", seq: 4, time: 1200, data: { turn: 1, reason: { kind: "completed" } } },
+      ],
+      pattern: /缺少有效的事件类型/,
+    },
+  ];
+  for (const { name, events, pattern } of cases) {
+    const file = writeSession(home + "/.dsh", "workspace-a", name, events);
+    const outbox = path.join(home, `out-${name}`);
+    const result = runTool([
+      "sync", "--session", file, "--local", "--project", "proj-bad-turn", "--outbox", outbox, "--json",
+    ], { home });
+    assert.equal(result.status, 1, `${name}: ${result.stderr}`);
+    const text = result.stdout + result.stderr;
+    assert.equal(text.includes("SECRET_TURN_MARKER"), false, name);
+    assert.equal(text.includes("SECRET_EVENT_DATA_MARKER"), false, name);
+    const summary = JSON.parse(result.stdout);
+    assert.equal(summary.ok, false, name);
+    assert.equal(summary.failed, 1, name);
+    assert.equal(summary.exported, 0, name);
+    assert.equal(summary.items[0].status, "failed", name);
+    assert.match(summary.items[0].error, pattern, name);
+    assert.equal(fs.existsSync(outbox), false, name);
+  }
 });
 
 test("damaged session logs fail clearly without generating partial traces", () => {
@@ -1322,6 +1707,7 @@ test("Unicode field limits match server validation and --context is validated an
     [JSON.stringify({ inputSummary: "" }), /必须是非空字符串/],
     [JSON.stringify({ outputSummary: 123 }), /必须是非空字符串/],
     [JSON.stringify({ inputSummary: "😀".repeat(8001) }), /不能超过 16000/],
+    [JSON.stringify({ inputSummary: "bad\ud800" }), /无效的 Unicode/],
   ];
   for (let index = 0; index < badContexts.length; index += 1) {
     const [content, pattern] = badContexts[index];
@@ -1364,4 +1750,115 @@ test("Unicode field limits match server validation and --context is validated an
   assert.equal(JSON.stringify(contextTrace).includes("SECRET_CONTEXT_TOKEN"), false);
   assert.equal(contextOutput.includes("SECRET_CONTEXT_MARKER"), false);
   assert.equal(contextOutput.includes("SECRET_CONTEXT_TOKEN"), false);
+});
+
+test("--dry-run performs the same field, step-count, and size validation as real generation", () => {
+  const home = tempDir();
+  const tooManySteps = [
+    { type: "session", version: 4, id: "sess-too-many-steps", createdAt: 900, cwd: "/tmp/synthetic", isSeeded: false, delegationDepth: 0 },
+    { type: "model/selection", seq: 1, time: 910, data: { provider: "deepseek", model: "model-limit" } },
+    { type: "turn/start", seq: 2, time: 1000, data: { turn: 1 } },
+  ];
+  for (let index = 0; index < 5001; index += 1) {
+    tooManySteps.push({
+      type: "tool/call",
+      seq: index + 3,
+      time: 1000 + index,
+      data: { turn: 1, step: 1, callId: `c${index}`, name: `tool_${index}` },
+    });
+  }
+  tooManySteps.push({ type: "turn/end", seq: 5004, time: 7000, data: { turn: 1, reason: { kind: "completed" } } });
+  const tooManyFile = writeSession(home + "/.dsh", "workspace-a", "sess-too-many-steps", tooManySteps);
+  const dryLimitOutbox = path.join(home, "out-dry-step-limit");
+  const dryLimit = runTool([
+    "sync", "--session", tooManyFile, "--project", "proj-limit", "--outbox", dryLimitOutbox, "--dry-run", "--json",
+  ], { home });
+  assert.equal(dryLimit.status, 1, dryLimit.stderr);
+  const dryLimitSummary = JSON.parse(dryLimit.stdout);
+  assert.equal(dryLimitSummary.dryRun, true);
+  assert.equal(dryLimitSummary.ok, false);
+  assert.equal(dryLimitSummary.failed, 1);
+  assert.equal(dryLimitSummary.exported, 0);
+  assert.match(dryLimitSummary.items[0].error, /5000/);
+  assert.equal(fs.existsSync(dryLimitOutbox), false);
+  const realLimit = runTool([
+    "sync", "--session", tooManyFile, "--local", "--project", "proj-limit",
+    "--outbox", dryLimitOutbox, "--json",
+  ], { home });
+  assert.equal(realLimit.status, 1, realLimit.stderr);
+  const realLimitSummary = JSON.parse(realLimit.stdout);
+  assert.equal(realLimitSummary.failed, 1);
+  assert.equal(realLimitSummary.exported, 0);
+  assert.match(realLimitSummary.items[0].error, /5000/);
+  assert.equal(fs.existsSync(dryLimitOutbox), false);
+
+  const longName = "汉".repeat(500);
+  const oversized = [
+    { type: "session", version: 4, id: "sess-oversized", createdAt: 900, cwd: "/tmp/synthetic", isSeeded: false, delegationDepth: 0 },
+    { type: "model/selection", seq: 1, time: 910, data: { provider: "deepseek", model: "model-limit" } },
+    { type: "turn/start", seq: 2, time: 1000, data: { turn: 1 } },
+  ];
+  for (let index = 0; index < 5000; index += 1) {
+    oversized.push({
+      type: "tool/call",
+      seq: index + 3,
+      time: 1000 + index,
+      data: { turn: 1, step: 1, callId: `big${index}`, name: longName },
+    });
+  }
+  oversized.push({ type: "turn/end", seq: 5003, time: 7000, data: { turn: 1, reason: { kind: "completed" } } });
+  const oversizedFile = writeSession(home + "/.dsh", "workspace-a", "sess-oversized", oversized);
+  const drySizeOutbox = path.join(home, "out-dry-size-limit");
+  const drySize = runTool([
+    "sync", "--session", oversizedFile, "--project", "proj-limit", "--outbox", drySizeOutbox, "--dry-run", "--json",
+  ], { home });
+  assert.equal(drySize.status, 1, drySize.stderr);
+  const drySizeSummary = JSON.parse(drySize.stdout);
+  assert.equal(drySizeSummary.failed, 1);
+  assert.equal(drySizeSummary.exported, 0);
+  assert.match(drySizeSummary.items[0].error, /5 MiB/);
+  assert.equal(fs.existsSync(drySizeOutbox), false);
+  const realSize = runTool([
+    "sync", "--session", oversizedFile, "--local", "--project", "proj-limit",
+    "--outbox", drySizeOutbox, "--json",
+  ], { home });
+  assert.equal(realSize.status, 1, realSize.stderr);
+  assert.match(JSON.parse(realSize.stdout).items[0].error, /5 MiB/);
+  assert.equal(fs.existsSync(drySizeOutbox), false);
+
+  const longSessionId = "s".repeat(240);
+  const badFieldFile = writeSession(home + "/.dsh", "workspace-a", longSessionId, [
+    { type: "session", version: 4, id: longSessionId },
+    { type: "model/selection", seq: 1, time: 900, data: { provider: "deepseek", model: "model-limit" } },
+    { type: "turn/start", seq: 2, time: 1000, data: { turn: 1 } },
+    { type: "turn/end", seq: 3, time: 1200, data: { turn: 1, reason: { kind: "completed" } } },
+  ]);
+  const dryFieldOutbox = path.join(home, "out-dry-field");
+  const dryField = runTool([
+    "sync", "--session", badFieldFile, "--project", "proj-limit", "--outbox", dryFieldOutbox, "--dry-run", "--json",
+  ], { home });
+  assert.equal(dryField.status, 1, dryField.stderr);
+  const dryFieldSummary = JSON.parse(dryField.stdout);
+  assert.equal(dryFieldSummary.failed, 1);
+  assert.equal(dryFieldSummary.exported, 0);
+  assert.match(dryFieldSummary.items[0].error, /runId.*240/);
+  assert.equal(fs.existsSync(dryFieldOutbox), false);
+
+  const badUnicodeFile = writeSession(home + "/.dsh", "workspace-a", "sess-bad-unicode", [
+    { type: "session", version: 4, id: "sess-\ud800bad" },
+    { type: "model/selection", seq: 1, time: 900, data: { provider: "deepseek", model: "model-limit" } },
+    { type: "turn/start", seq: 2, time: 1000, data: { turn: 1 } },
+    { type: "turn/end", seq: 3, time: 1200, data: { turn: 1, reason: { kind: "completed" } } },
+  ]);
+  const dryUnicodeOutbox = path.join(home, "out-dry-unicode");
+  const dryUnicode = runTool([
+    "sync", "--session", badUnicodeFile, "--project", "proj-limit",
+    "--outbox", dryUnicodeOutbox, "--dry-run", "--json",
+  ], { home });
+  assert.equal(dryUnicode.status, 1, dryUnicode.stderr);
+  const dryUnicodeSummary = JSON.parse(dryUnicode.stdout);
+  assert.equal(dryUnicodeSummary.failed, 1);
+  assert.equal(dryUnicodeSummary.exported, 0);
+  assert.match(dryUnicodeSummary.items[0].error, /无效的 Unicode/);
+  assert.equal(fs.existsSync(dryUnicodeOutbox), false);
 });
