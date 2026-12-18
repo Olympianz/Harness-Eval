@@ -66,3 +66,9 @@ class CollectorTests(unittest.TestCase):
         path=Path(self.tmp.name)/"orphan.json"
         path.write_text(json.dumps(data))
         self.assertNotEqual(self.collect("otlp",path,check=False).returncode,0)
+
+    def test_unicode_field_length_matches_server(self):
+        too_long = self.collect("generic", SAMPLES/"generic.json", "--title", "😀" * 121, check=False)
+        self.assertNotEqual(too_long.returncode, 0)
+        boundary = self.collect("generic", SAMPLES/"generic.json", "--title", "😀" * 120)
+        self.assertEqual(boundary.returncode, 0)

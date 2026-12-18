@@ -16,7 +16,25 @@ const SESSION_FILE = "session.v4.jsonl.zstd";
 const DEFAULT_PROJECT = "default";
 const MAX_TEXT = 240;
 const MAX_STEP_NAME = 500;
+const MAX_CONTEXT = 16000;
 const MAX_CHILD_OUTPUT = 10 * 1024 * 1024;
+const CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
+const UNSENDABLE_CHARS = /[^\u0020-\u00ff]/;
+const PROJECT_ID_PATTERN = /^[\p{L}\p{N}_][\p{L}\p{N}._-]*$/u;
+
+const URL_KEYS = ["url", "HARNESS_EVAL_URL", "harnessEvalUrl"];
+const TOKEN_KEYS = ["token", "TRACE_INGEST_TOKEN", "traceIngestToken"];
+const CF_ID_KEYS = ["cfAccessClientId", "CF_ACCESS_CLIENT_ID"];
+const CF_SECRET_KEYS = ["cfAccessClientSecret", "CF_ACCESS_CLIENT_SECRET"];
+const ORIGIN_KEYS = ["origin", "credentialOrigin"];
+
+const COMMAND_FLAGS = {
+  init: new Set(["url", "project", "projectId", "token", "clientId", "clientSecret", "config", "json"]),
+  sync: new Set([
+    "all", "session", "since", "project", "projectId", "case", "version", "outbox",
+    "context", "local", "dryRun", "json", "config", "sessionsRoot",
+  ]),
+};
 
 const USAGE = `用法：
   node tools/dsh-trace.mjs init [--url URL] [--project ID] [--token TOKEN]
@@ -28,10 +46,43 @@ const USAGE = `用法：
 环境变量（优先于配置文件）：
   HARNESS_EVAL_URL, TRACE_INGEST_TOKEN, PROJECT_ID,
   CF_ACCESS_CLIENT_ID, CF_ACCESS_CLIENT_SECRET
-配置文件默认路径：~/.config/harness-eval/dsh-trace.json（权限 0600）
+配置文件默认路径：~/.config/harness-eval/dsh-trace.json（目录 0700、文件 0600）
+配置文件中的凭据绑定到 init 时的实验台 origin；切换地址后需重新 init
+或通过环境变量显式提供凭据。未知参数或缺少参数值会直接报错退出。
 `;
 
 class UsageError extends Error {}
+
+const REDACTION_SECRETS = new Set();
+
+function registerSecrets(...values) {
+  for (const value of values) {
+    if (typeof value !== "string") continue;
+    for (const candidate of [value, value.trim()]) {
+      if (candidate) REDACTION_SECRETS.add(candidate);
+    }
+  }
+}
+
+function redactSecrets(value) {
+  let text = String(value ?? "");
+  const secrets = [...REDACTION_SECRETS].sort((left, right) => right.length - left.length);
+  for (const secret of secrets) {
+    text = text.split(secret).join("[REDACTED]");
+  }
+  return text;
+}
+
+function redactValue(value) {
+  if (typeof value === "string") return redactSecrets(value);
+  if (Array.isArray(value)) return value.map(redactValue);
+  if (value && typeof value === "object") {
+    const copy = {};
+    for (const [key, item] of Object.entries(value)) copy[key] = redactValue(item);
+    return copy;
+  }
+  return value;
+}
 
 function homeDir() {
   return process.env.HOME || os.homedir();
@@ -49,16 +100,43 @@ function str(value) {
 }
 
 function clip(value, maximum) {
-  const chars = Array.from(value);
-  if (chars.length <= maximum) return value;
-  return chars.slice(0, maximum).join("");
+  const text = String(value);
+  if (text.length <= maximum) return text;
+  let result = "";
+  let used = 0;
+  for (const character of text) {
+    if (used + character.length > maximum) break;
+    result += character;
+    used += character.length;
+  }
+  return result;
 }
 
-function explicitText(value, label) {
+function explicitText(value, label, maximum = MAX_TEXT) {
   const text = str(value);
   if (!text) throw new UsageError(`${label} 不能为空`);
-  if (Array.from(text).length > MAX_TEXT) throw new UsageError(`${label} 不能超过 ${MAX_TEXT} 个字符`);
+  if (CONTROL_CHARS.test(text)) throw new UsageError(`${label} 不能包含换行或控制字符`);
+  if (text.length > maximum) {
+    throw new UsageError(`${label} 不能超过 ${maximum} 个字符（按服务端 JS 长度校验）`);
+  }
   return text;
+}
+
+function explicitProjectId(value) {
+  const text = explicitText(value, "项目 ID");
+  if (!PROJECT_ID_PATTERN.test(text)) {
+    throw new UsageError("项目 ID 只能包含字母、数字、点、下划线和连字符，且必须以字母、数字或下划线开头");
+  }
+  return text;
+}
+
+function validateCredentialValue(value, label) {
+  if (CONTROL_CHARS.test(value)) {
+    throw new UsageError(`${label} 包含换行或控制字符，请重新配置`);
+  }
+  if (UNSENDABLE_CHARS.test(value)) {
+    throw new UsageError(`${label} 包含无法发送的字符，请重新配置`);
+  }
 }
 
 function configPathFrom(override) {
@@ -79,6 +157,30 @@ function configValue(config, keys) {
     if (typeof value === "string" && value.trim()) return value.trim();
   }
   return undefined;
+}
+
+function originOf(raw) {
+  const value = str(raw);
+  if (!value) return null;
+  try {
+    return new URL(value).origin;
+  } catch {
+    return null;
+  }
+}
+
+function configOriginOf(config, explicitOrigin) {
+  if (typeof explicitOrigin === "string" && explicitOrigin.trim()) {
+    const origin = originOf(explicitOrigin);
+    if (origin) return origin;
+  }
+  const stored = configValue(config, ORIGIN_KEYS);
+  if (stored) {
+    const origin = originOf(stored);
+    if (origin) return origin;
+  }
+  const configUrl = configValue(config, URL_KEYS);
+  return configUrl ? originOf(configUrl) : null;
 }
 
 function readConfig(filePath) {
@@ -103,14 +205,12 @@ function readConfig(filePath) {
 
 function writeConfig(filePath, config) {
   const dir = path.dirname(filePath);
-  const dirExisted = fs.existsSync(dir);
-  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  if (!dirExisted) {
-    try {
-      fs.chmodSync(dir, 0o700);
-    } catch {
-      // Best effort; the secret file itself is always written with mode 0600.
-    }
+  try {
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    // Existing directories may have broader permissions from an older run.
+    fs.chmodSync(dir, 0o700);
+  } catch (error) {
+    throw new UsageError(`无法准备配置目录 ${dir}（需要 0700 权限）：${error.message}`);
   }
   const temporary = path.join(dir, `.dsh-trace.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`);
   const body = JSON.stringify(config, null, 2) + "\n";
@@ -165,18 +265,55 @@ function validateAccess(clientId, clientSecret) {
 
 function resolveEffectiveConfig(fileConfig, projectOverride) {
   const env = process.env;
-  const url = str(env.HARNESS_EVAL_URL) ||
-    configValue(fileConfig, ["url", "HARNESS_EVAL_URL", "harnessEvalUrl"]);
-  const token = str(env.TRACE_INGEST_TOKEN) ||
-    configValue(fileConfig, ["token", "TRACE_INGEST_TOKEN", "traceIngestToken"]);
+  const envUrl = str(env.HARNESS_EVAL_URL);
+  const configUrl = configValue(fileConfig, URL_KEYS);
+  const url = envUrl || configUrl;
+  const urlOrigin = originOf(url);
+  const configOrigin = configOriginOf(fileConfig);
+  const envToken = str(env.TRACE_INGEST_TOKEN);
+  const configToken = configValue(fileConfig, TOKEN_KEYS);
+  const envCfClientId = str(env.CF_ACCESS_CLIENT_ID);
+  const configCfClientId = configValue(fileConfig, CF_ID_KEYS);
+  const envCfClientSecret = str(env.CF_ACCESS_CLIENT_SECRET);
+  const configCfClientSecret = configValue(fileConfig, CF_SECRET_KEYS);
+  const configHasCreds = Boolean(configToken || configCfClientId || configCfClientSecret);
+  const credsBound = Boolean(configHasCreds && configOrigin && urlOrigin && configOrigin === urlOrigin);
+  const originChanged = Boolean(configHasCreds && configOrigin && urlOrigin && configOrigin !== urlOrigin);
+  const originUnbound = Boolean(configHasCreds && !configOrigin);
   const projectId = projectOverride !== undefined
     ? projectOverride
     : (str(env.PROJECT_ID) || configValue(fileConfig, ["projectId", "project", "PROJECT_ID"]));
-  const cfAccessClientId = str(env.CF_ACCESS_CLIENT_ID) ||
-    configValue(fileConfig, ["cfAccessClientId", "CF_ACCESS_CLIENT_ID"]);
-  const cfAccessClientSecret = str(env.CF_ACCESS_CLIENT_SECRET) ||
-    configValue(fileConfig, ["cfAccessClientSecret", "CF_ACCESS_CLIENT_SECRET"]);
-  return { url, token, projectId, cfAccessClientId, cfAccessClientSecret };
+  const token = envToken || (credsBound ? configToken : "");
+  const cfAccessClientId = envCfClientId || (credsBound ? configCfClientId : "");
+  const cfAccessClientSecret = envCfClientSecret || (credsBound ? configCfClientSecret : "");
+  const missingExplicit = originChanged || originUnbound
+    ? ((Boolean(configToken) && !envToken) ||
+       (Boolean(configCfClientId || configCfClientSecret) && !(envCfClientId && envCfClientSecret)))
+    : false;
+  return {
+    url,
+    token,
+    projectId,
+    cfAccessClientId,
+    cfAccessClientSecret,
+    urlOrigin,
+    configOrigin,
+    configHasCreds,
+    credsBound,
+    originChanged,
+    originUnbound,
+    missingExplicit,
+    configToken,
+    configCfClientId,
+    configCfClientSecret,
+  };
+}
+
+function credentialOriginError(effective) {
+  const binding = effective.configOrigin
+    ? `配置文件中的凭据绑定于 ${effective.configOrigin}，当前实验台地址为 ${effective.urlOrigin || "（未配置）"}`
+    : "配置文件中的凭据未绑定到当前实验台地址";
+  return new UsageError(`${binding}。请重新运行 node tools/dsh-trace.mjs init，或通过环境变量 HARNESS_EVAL_URL、TRACE_INGEST_TOKEN、CF_ACCESS_CLIENT_ID、CF_ACCESS_CLIENT_SECRET 显式提供凭据`);
 }
 
 function promptRaw(question, hidden) {
@@ -233,19 +370,40 @@ async function runInit(args) {
   const configPath = configPathFrom(args.config);
   const existing = readConfig(configPath);
   const env = process.env;
-  let url = str(args.url) || str(env.HARNESS_EVAL_URL) ||
-    configValue(existing, ["url", "HARNESS_EVAL_URL", "harnessEvalUrl"]);
-  let token = str(args.token) || str(env.TRACE_INGEST_TOKEN) ||
-    configValue(existing, ["token", "TRACE_INGEST_TOKEN", "traceIngestToken"]);
-  let projectId = str(args.project ?? args.projectId) || str(env.PROJECT_ID) ||
-    configValue(existing, ["projectId", "project", "PROJECT_ID"]);
-  let clientId = str(args.clientId) || str(env.CF_ACCESS_CLIENT_ID) ||
-    configValue(existing, ["cfAccessClientId", "CF_ACCESS_CLIENT_ID"]);
-  let clientSecret = str(args.clientSecret) || str(env.CF_ACCESS_CLIENT_SECRET) ||
-    configValue(existing, ["cfAccessClientSecret", "CF_ACCESS_CLIENT_SECRET"]);
+  const existingOrigin = configOriginOf(existing);
+  registerSecrets(
+    configValue(existing, TOKEN_KEYS),
+    configValue(existing, CF_ID_KEYS),
+    configValue(existing, CF_SECRET_KEYS),
+    str(env.TRACE_INGEST_TOKEN),
+    str(env.CF_ACCESS_CLIENT_ID),
+    str(env.CF_ACCESS_CLIENT_SECRET),
+    str(args.token),
+    str(args.clientId),
+    str(args.clientSecret),
+  );
+  let url = str(args.url) || str(env.HARNESS_EVAL_URL) || configValue(existing, URL_KEYS);
+  let token = str(args.token);
+  let projectId = str(args.project ?? args.projectId);
+  let clientId = str(args.clientId);
+  let clientSecret = str(args.clientSecret);
+
+  if (process.stdin.isTTY && !url) {
+    url = (await promptRaw("实验台地址 HARNESS_EVAL_URL: ", false)).trim();
+  }
+  if (!url) throw new UsageError("缺少 HARNESS_EVAL_URL：请通过环境变量、参数或交互输入提供");
+  url = validateUrl(url);
+  const origin = new URL(url).origin;
+  const sameOrigin = Boolean(existingOrigin && existingOrigin === origin);
+
+  token = token || str(env.TRACE_INGEST_TOKEN) || (sameOrigin ? configValue(existing, TOKEN_KEYS) : "");
+  clientId = clientId || str(env.CF_ACCESS_CLIENT_ID) || (sameOrigin ? configValue(existing, CF_ID_KEYS) : "");
+  clientSecret = clientSecret || str(env.CF_ACCESS_CLIENT_SECRET) ||
+    (sameOrigin ? configValue(existing, CF_SECRET_KEYS) : "");
+  projectId = projectId || str(env.PROJECT_ID) ||
+    (sameOrigin ? configValue(existing, ["projectId", "project", "PROJECT_ID"]) : "");
 
   if (process.stdin.isTTY) {
-    if (!url) url = (await promptRaw("实验台地址 HARNESS_EVAL_URL: ", false)).trim();
     if (!projectId) projectId = (await promptRaw("项目 ID [default]: ", false)).trim() || DEFAULT_PROJECT;
     if (!token) token = (await promptRaw("项目接入密钥 TRACE_INGEST_TOKEN: ", true)).trim();
     if (!clientId && !clientSecret) {
@@ -253,23 +411,25 @@ async function runInit(args) {
       if (clientId) {
         clientSecret = (await promptRaw("Cloudflare Access Client Secret: ", true)).trim();
       }
+    } else if (clientId && !clientSecret) {
+      clientSecret = (await promptRaw("Cloudflare Access Client Secret: ", true)).trim();
     }
   }
 
-  url = str(url);
-  if (!url) throw new UsageError("缺少 HARNESS_EVAL_URL：请通过环境变量、参数或交互输入提供");
-  url = validateUrl(url);
   token = str(token);
   if (!token) throw new UsageError("缺少 TRACE_INGEST_TOKEN：请通过环境变量、参数或交互输入提供");
-  projectId = str(projectId) || DEFAULT_PROJECT;
-  if (Array.from(projectId).length > MAX_TEXT) {
-    throw new UsageError(`项目 ID 不能超过 ${MAX_TEXT} 个字符`);
-  }
+  projectId = explicitProjectId(str(projectId) || DEFAULT_PROJECT);
   clientId = str(clientId);
   clientSecret = str(clientSecret);
+  registerSecrets(token, clientId, clientSecret);
+  validateCredentialValue(token, "TRACE_INGEST_TOKEN");
   validateAccess(clientId, clientSecret);
+  if (clientId) {
+    validateCredentialValue(clientId, "CF_ACCESS_CLIENT_ID");
+    validateCredentialValue(clientSecret, "CF_ACCESS_CLIENT_SECRET");
+  }
 
-  const saved = { url, projectId, token };
+  const saved = { url, origin, projectId, token };
   if (clientId) {
     saved.cfAccessClientId = clientId;
     saved.cfAccessClientSecret = clientSecret;
@@ -282,26 +442,31 @@ async function runInit(args) {
       configPath,
       projectId,
       url,
+      origin,
       accessTokenConfigured: Boolean(clientId),
     }, null, 2) + "\n");
   } else {
-    process.stdout.write(`配置已保存到 ${configPath}（权限 0600）\n`);
+    process.stdout.write(`配置已保存到 ${configPath}（目录 0700、文件 0600）\n`);
     process.stdout.write(`实验台：${url}\n`);
     process.stdout.write(`项目 ID：${projectId}\n`);
     process.stdout.write("项目接入密钥与 Access 服务令牌已保存，不在输出中显示。\n");
   }
 }
 
+const BOOLEAN_FLAGS = new Set(["all", "local", "dry-run", "json", "help"]);
+
 function parseArgs(argv) {
   const result = { _: [] };
-  const booleanFlags = new Set(["all", "local", "dry-run", "json", "help"]);
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index];
     if (arg === "-h" || arg === "--help") {
       result.help = true;
       continue;
     }
-    if (arg === "--") continue;
+    if (arg === "--") {
+      result._.push(...argv.slice(index + 1));
+      break;
+    }
     if (arg.startsWith("--")) {
       let key = arg.slice(2);
       let value;
@@ -312,14 +477,17 @@ function parseArgs(argv) {
       }
       if (!key) throw new UsageError("无效参数 --");
       const camel = key.replace(/-([a-z])/g, (_, letter) => letter.toUpperCase());
-      if (booleanFlags.has(key)) {
+      if (BOOLEAN_FLAGS.has(key)) {
         if (value !== undefined) throw new UsageError(`参数 --${key} 不需要值`);
         result[camel] = true;
         continue;
       }
       if (value === undefined) {
-        if (index + 1 >= argv.length) throw new UsageError(`参数 --${key} 缺少值`);
-        value = argv[index + 1];
+        const next = argv[index + 1];
+        if (next === undefined || next.startsWith("-")) {
+          throw new UsageError(`参数 --${key} 缺少值`);
+        }
+        value = next;
         index += 1;
       }
       result[camel] = value;
@@ -329,6 +497,18 @@ function parseArgs(argv) {
     result._.push(arg);
   }
   return result;
+}
+
+function validateCommandArgs(command, args) {
+  const allowed = COMMAND_FLAGS[command];
+  if (!allowed) throw new UsageError(`未知子命令：${command}（可用：init、sync）`);
+  for (const key of Object.keys(args)) {
+    if (key === "_" || key === "help") continue;
+    if (!allowed.has(key)) {
+      const flag = key.replace(/[A-Z]/g, (letter) => "-" + letter.toLowerCase());
+      throw new UsageError(`未知参数 --${flag}`);
+    }
+  }
 }
 
 function eventTime(event) {
@@ -353,6 +533,22 @@ function modelFromEvent(event) {
   return "";
 }
 
+function eventTurnNumber(event) {
+  const raw = event?.data?.turn ?? event?.turn;
+  if (Number.isInteger(raw) && raw >= 0) return raw;
+  if (typeof raw === "string" && /^\d+$/.test(raw.trim())) {
+    const value = Number(raw.trim());
+    if (Number.isSafeInteger(value) && value >= 0) return value;
+  }
+  return null;
+}
+
+function reasonKindFromEvent(event) {
+  const data = event.data && typeof event.data === "object" ? event.data : {};
+  return str(data.reason?.kind) || str(data.reason) ||
+    str(event.reason?.kind) || str(event.reason) || "";
+}
+
 function decompressSession(filePath) {
   if (typeof zlib.zstdDecompressSync !== "function") {
     throw new Error("当前 Node.js 不支持 zstd，请使用 Node.js 24 或更新版本");
@@ -368,16 +564,17 @@ function decompressSession(filePath) {
   for (let index = 0; index < lines.length; index += 1) {
     const line = lines[index].trim();
     if (!line) continue;
+    let event;
     try {
-      const event = JSON.parse(line);
-      if (!event || typeof event !== "object" || Array.isArray(event)) throw new Error("invalid event");
-      events.push(event);
+      event = JSON.parse(line);
     } catch {
-      // Tolerate a trailing partial line from an in-progress write; never log line contents.
-      const hasFollowingContent = lines.slice(index + 1).some((rest) => rest.trim());
-      if (!hasFollowingContent) break;
+      // Never include the raw line in the error: a damaged log may contain private text.
       throw new Error(`会话文件第 ${index + 1} 行不是有效 JSON：${filePath}`);
     }
+    if (!event || typeof event !== "object" || Array.isArray(event)) {
+      throw new Error(`会话文件第 ${index + 1} 行不是有效事件对象：${filePath}`);
+    }
+    events.push(event);
   }
   return events;
 }
@@ -385,66 +582,147 @@ function decompressSession(filePath) {
 function parseSession(filePath) {
   const events = decompressSession(filePath);
   let eventSessionId = "";
-  let title = "";
-  let latestModel = "";
-  let current = null;
+  let selectionModel = "";
+  let pendingHeaderModel = "";
+  const preStartHeaders = new Map();
+  const preStartSelections = new Map();
+  const pendingEventsByTurn = new Map();
+  const turnsByNumber = new Map();
+  const activeTurns = new Set();
+  const turnOrder = [];
   let sequentialTurn = 0;
-  const turns = [];
 
   for (const event of events) {
     const type = event.type;
     if (type === "session") {
       const id = str(event.id) || str(event.data?.id);
       if (id) eventSessionId = id;
-    } else if (type === "session/title") {
-      const value = str(event.data?.title) || str(event.title);
-      if (value) title = value;
+      continue;
     }
-    const model = modelFromEvent(event);
-    if (model) latestModel = model;
+    if (type === "session/title") continue;
 
     if (type === "turn/start") {
       sequentialTurn += 1;
-      const rawTurn = event.data?.turn ?? event.turn;
-      let turnNumber = sequentialTurn;
-      if (Number.isInteger(rawTurn)) turnNumber = rawTurn;
-      else if (typeof rawTurn === "string" && /^\d+$/.test(rawTurn.trim())) {
-        turnNumber = Number(rawTurn.trim());
+      const explicitTurn = eventTurnNumber(event);
+      const turnNumber = explicitTurn !== null ? explicitTurn : sequentialTurn;
+      if (turnsByNumber.has(turnNumber)) {
+        throw new Error(`会话包含重复的 turn/start：turn ${turnNumber}`);
       }
-      current = {
+      const turn = {
         turn: turnNumber,
-        events: [],
+        events: [event, ...(pendingEventsByTurn.get(turnNumber) || [])],
         ended: false,
         reasonKind: null,
-        model: model || latestModel,
-        endTime: eventTime(event),
+        headerModel: preStartHeaders.get(turnNumber) || "",
+        selectionModel: preStartSelections.get(turnNumber) || "",
+        inheritedModel: selectionModel,
       };
-      current.events.push(event);
+      preStartHeaders.delete(turnNumber);
+      preStartSelections.delete(turnNumber);
+      pendingEventsByTurn.delete(turnNumber);
+      if (!turn.headerModel) turn.headerModel = pendingHeaderModel;
+      pendingHeaderModel = "";
+      turnsByNumber.set(turnNumber, turn);
+      activeTurns.add(turn);
+      turnOrder.push(turn);
       continue;
     }
-    if (!current) continue;
-    current.events.push(event);
-    if (model) current.model = model;
-    const tm = eventTime(event);
-    if (tm !== null) current.endTime = tm;
+
     if (type === "turn/end") {
-      const endTurn = event.data?.turn ?? event.turn;
-      const matches = endTurn === undefined || endTurn === null ||
-        String(endTurn) === String(current.turn);
-      if (matches) {
-        current.ended = true;
-        current.reasonKind = str(event.data?.reason?.kind) ||
-          str(event.data?.reason) || str(event.reason?.kind) || "";
-        if (!current.model && latestModel) current.model = latestModel;
-        turns.push(current);
-        current = null;
+      const explicitTurn = eventTurnNumber(event);
+      let target = null;
+      if (explicitTurn !== null) {
+        const candidate = turnsByNumber.get(explicitTurn);
+        if (candidate && !candidate.ended) target = candidate;
+      } else if (activeTurns.size === 1) {
+        target = activeTurns.values().next().value;
       }
+      if (!target) continue;
+      target.ended = true;
+      target.reasonKind = reasonKindFromEvent(event);
+      target.events.push(event);
+      activeTurns.delete(target);
+      continue;
+    }
+
+    if (type === "request/header") {
+      const model = modelFromEvent(event);
+      if (!model) continue;
+      const explicitTurn = eventTurnNumber(event);
+      if (explicitTurn !== null) {
+        const turn = turnsByNumber.get(explicitTurn);
+        if (turn && !turn.ended) {
+          turn.headerModel = model;
+          turn.events.push(event);
+        } else if (!turn) {
+          preStartHeaders.set(explicitTurn, model);
+        }
+        continue;
+      }
+      if (activeTurns.size === 1) {
+        const turn = activeTurns.values().next().value;
+        turn.headerModel = model;
+        turn.events.push(event);
+      } else if (activeTurns.size === 0) {
+        pendingHeaderModel = model;
+      }
+      continue;
+    }
+
+    if (type === "model/selection") {
+      const model = modelFromEvent(event);
+      if (!model) continue;
+      const explicitTurn = eventTurnNumber(event);
+      if (explicitTurn !== null) {
+        const turn = turnsByNumber.get(explicitTurn);
+        if (turn && !turn.ended) {
+          turn.selectionModel = model;
+          turn.events.push(event);
+        } else if (!turn) {
+          preStartSelections.set(explicitTurn, model);
+        }
+        continue;
+      }
+      selectionModel = model;
+      if (activeTurns.size === 1) {
+        const turn = activeTurns.values().next().value;
+        turn.selectionModel = model;
+        turn.events.push(event);
+      }
+      continue;
+    }
+
+    const explicitTurn = eventTurnNumber(event);
+    if (explicitTurn !== null) {
+      const turn = turnsByNumber.get(explicitTurn);
+      if (turn && !turn.ended) turn.events.push(event);
+      else if (!turn) {
+        if (!pendingEventsByTurn.has(explicitTurn)) pendingEventsByTurn.set(explicitTurn, []);
+        pendingEventsByTurn.get(explicitTurn).push(event);
+      }
+      continue;
+    }
+    // Events without any turn marker are only safe to attach to a single active turn.
+    if (activeTurns.size === 1) {
+      activeTurns.values().next().value.events.push(event);
     }
   }
 
   const directoryId = path.basename(path.dirname(path.resolve(filePath)));
   const sessionId = eventSessionId || directoryId || "session";
-  return { sessionId, title, model: latestModel, turns };
+  const turns = turnOrder.filter((turn) => turn.ended).map((turn) => {
+    let endTime = null;
+    for (const event of turn.events) {
+      const tm = eventTime(event);
+      if (tm !== null) endTime = tm;
+    }
+    return { ...turn, endTime };
+  });
+  return {
+    sessionId,
+    model: selectionModel,
+    turns,
+  };
 }
 
 function mapState(kind) {
@@ -492,9 +770,9 @@ function exportTurn(session, turn, options) {
   }
 
   for (const call of calls) {
-    const found = call.callId ? results.get(call.callId) : undefined;
-    if (!found || found.length === 0) call.step.status = "error";
-    else call.step.status = found.some(Boolean) ? "error" : "ok";
+    const queue = call.callId ? results.get(call.callId) : undefined;
+    if (!queue || queue.length === 0) call.step.status = "error";
+    else call.step.status = queue.shift() ? "error" : "ok";
   }
 
   if (tokensSeen && !Number.isSafeInteger(tokens)) {
@@ -512,14 +790,18 @@ function exportTurn(session, turn, options) {
   const durationMs = firstTime !== null && lastTime !== null
     ? Math.max(0, Math.round(lastTime - firstTime))
     : undefined;
+  if (durationMs !== undefined && !Number.isSafeInteger(durationMs)) {
+    throw new Error("耗时超出安全整数范围");
+  }
 
   const caseId = options.caseOverride
     ? options.caseOverride
-    : clip(str(session.title) || session.sessionId || "session", MAX_TEXT);
-  const rawVersion = options.versionOverride || str(turn.model) || str(session.model) || "unknown";
+    : clip(str(session.sessionId) || "session", MAX_TEXT);
+  const rawVersion = options.versionOverride || str(turn.headerModel) ||
+    str(turn.selectionModel) || str(turn.inheritedModel) || "unknown";
   const version = clip(rawVersion, MAX_TEXT);
   const runId = `${session.sessionId}-turn-${turn.turn}`;
-  if (Array.from(runId).length > MAX_TEXT) {
+  if (runId.length > MAX_TEXT) {
     throw new Error(`runId 超过 ${MAX_TEXT} 个字符：会话 ID 过长`);
   }
   const state = mapState(turn.reasonKind);
@@ -545,7 +827,7 @@ function exportTurn(session, turn, options) {
     title,
     tokens,
     durationMs,
-    endTime: turn.endTime,
+    endTime: lastTime,
   };
 }
 
@@ -627,6 +909,37 @@ function parseSince(raw) {
   return parsed;
 }
 
+function validateContextFile(filePath) {
+  let raw;
+  try {
+    const stat = fs.statSync(filePath);
+    if (!stat.isFile()) throw new Error("不是普通文件");
+    raw = fs.readFileSync(filePath, "utf8");
+  } catch (error) {
+    throw new UsageError(`无法读取 --context 文件 ${filePath}：${error.message}`);
+  }
+  let data;
+  try {
+    data = JSON.parse(raw.replace(/^\uFEFF/, ""));
+  } catch {
+    throw new UsageError(`--context 文件不是有效 JSON：${filePath}`);
+  }
+  if (!data || typeof data !== "object" || Array.isArray(data)) {
+    throw new UsageError(`--context 文件必须是 JSON 对象：${filePath}`);
+  }
+  for (const field of ["inputSummary", "outputSummary"]) {
+    if (!Object.hasOwn(data, field)) continue;
+    const value = data[field];
+    if (typeof value !== "string" || !value.trim()) {
+      throw new UsageError(`--context 的 ${field} 必须是非空字符串`);
+    }
+    if (value.length > MAX_CONTEXT) {
+      throw new UsageError(`--context 的 ${field} 不能超过 ${MAX_CONTEXT} 个字符（按服务端 JS 长度校验）`);
+    }
+  }
+  return data;
+}
+
 function makeItem(exported, status, extras = {}) {
   const item = {
     sessionId: exported.sessionId,
@@ -642,18 +955,18 @@ function makeItem(exported, status, extras = {}) {
   if (exported.tokens !== undefined) item.tokens = exported.tokens;
   if (exported.durationMs !== undefined) item.durationMs = exported.durationMs;
   if (extras.file) item.file = extras.file;
-  if (extras.receipt) item.receipt = extras.receipt;
-  if (extras.error) item.error = extras.error;
+  if (extras.receipt) item.receipt = redactValue(extras.receipt);
+  if (extras.error) item.error = redactSecrets(extras.error);
   return item;
 }
 
 function childError(result, fallback) {
-  if (result.error) return result.error.message;
+  if (result.error) return redactSecrets(result.error.message);
   const stderr = (result.stderr || "").trim();
-  if (stderr) return stderr;
+  if (stderr) return redactSecrets(stderr);
   const stdout = (result.stdout || "").trim();
-  if (stdout) return stdout;
-  return `${fallback}（退出码 ${result.status}）`;
+  if (stdout) return redactSecrets(stdout);
+  return redactSecrets(`${fallback}（退出码 ${result.status}）`);
 }
 
 function runSync(args) {
@@ -661,32 +974,59 @@ function runSync(args) {
   if (args.all && args.session !== undefined) {
     throw new UsageError("--all 与 --session 不能同时使用");
   }
+  if (args.config !== undefined && !str(args.config)) throw new UsageError("--config 不能为空");
   const configPath = configPathFrom(args.config);
   const fileConfig = readConfig(configPath);
   const projectOverride = args.project ?? args.projectId;
   const effective = resolveEffectiveConfig(fileConfig, projectOverride);
-  const projectId = explicitText(effective.projectId || DEFAULT_PROJECT, "项目 ID");
+  registerSecrets(
+    effective.token,
+    effective.cfAccessClientId,
+    effective.cfAccessClientSecret,
+    effective.configToken,
+    effective.configCfClientId,
+    effective.configCfClientSecret,
+    str(process.env.TRACE_INGEST_TOKEN),
+    str(process.env.CF_ACCESS_CLIENT_ID),
+    str(process.env.CF_ACCESS_CLIENT_SECRET),
+  );
+  const projectId = explicitProjectId(effective.projectId || DEFAULT_PROJECT);
   const local = Boolean(args.local);
   const dryRun = Boolean(args.dryRun);
   const json = Boolean(args.json);
   const since = parseSince(args.since);
   const caseOverride = args.case !== undefined ? explicitText(args.case, "caseId") : undefined;
   const versionOverride = args.version !== undefined ? explicitText(args.version, "version") : undefined;
+  if (args.context !== undefined && !str(args.context)) throw new UsageError("--context 不能为空");
   const contextFile = args.context !== undefined
-    ? path.resolve(expandHome(args.context))
+    ? path.resolve(expandHome(str(args.context)))
     : undefined;
-  const outbox = path.resolve(expandHome(args.outbox || path.join(homeDir(), "HarnessEvalInbox", projectId)));
+  if (contextFile) validateContextFile(contextFile);
+  if (args.sessionsRoot !== undefined && !str(args.sessionsRoot)) {
+    throw new UsageError("--sessions-root 不能为空");
+  }
+  if (args.outbox !== undefined && !str(args.outbox)) throw new UsageError("--outbox 不能为空");
+  const outbox = path.resolve(expandHome(str(args.outbox) || path.join(homeDir(), "HarnessEvalInbox", projectId)));
   const root = sessionsRootFrom(args.sessionsRoot);
 
   let url;
   let token;
   if (!local && !dryRun) {
     url = validateUrl(effective.url);
+    if (effective.missingExplicit) throw credentialOriginError(effective);
     token = str(effective.token);
     if (!token) {
+      if (effective.configHasCreds && (effective.originChanged || effective.originUnbound)) {
+        throw credentialOriginError(effective);
+      }
       throw new UsageError("缺少项目接入密钥：请设置 TRACE_INGEST_TOKEN 或运行 node tools/dsh-trace.mjs init");
     }
+    validateCredentialValue(token, "TRACE_INGEST_TOKEN");
     validateAccess(effective.cfAccessClientId, effective.cfAccessClientSecret);
+    if (effective.cfAccessClientId) {
+      validateCredentialValue(effective.cfAccessClientId, "CF_ACCESS_CLIENT_ID");
+      validateCredentialValue(effective.cfAccessClientSecret, "CF_ACCESS_CLIENT_SECRET");
+    }
   }
 
   let files;
@@ -710,10 +1050,10 @@ function runSync(args) {
       const item = {
         sessionId: path.basename(path.dirname(path.resolve(file))),
         status: "failed",
-        error: error.message,
+        error: redactSecrets(error.message),
       };
       items.push(item);
-      if (!json) process.stderr.write(`[失败] ${item.sessionId}：${error.message}\n`);
+      if (!json) process.stderr.write(`[失败] ${item.sessionId}：${item.error}\n`);
       continue;
     }
     let mtimeMs = 0;
@@ -730,15 +1070,16 @@ function runSync(args) {
         exported = exportTurn(session, turn, { caseOverride, versionOverride });
       } catch (error) {
         failed += 1;
+        const message = redactSecrets(error.message);
         const item = {
           sessionId: session.sessionId,
           turn: turn.turn,
           runId: `${session.sessionId}-turn-${turn.turn}`,
           status: "failed",
-          error: error.message,
+          error: message,
         };
         items.push(item);
-        if (!json) process.stderr.write(`[失败] ${item.runId}：${error.message}\n`);
+        if (!json) process.stderr.write(`[失败] ${item.runId}：${message}\n`);
         continue;
       }
 
@@ -862,7 +1203,7 @@ async function main() {
   try {
     args = parseArgs(process.argv.slice(2));
   } catch (error) {
-    process.stderr.write(`dsh-trace: ${error.message}\n`);
+    process.stderr.write(`dsh-trace: ${redactSecrets(error.message)}\n`);
     process.exitCode = 2;
     return;
   }
@@ -878,11 +1219,11 @@ async function main() {
   const command = args._[0];
   const rest = { ...args, _: args._.slice(1) };
   try {
+    validateCommandArgs(command, rest);
     if (command === "init") await runInit(rest);
     else if (command === "sync") runSync(rest);
-    else throw new UsageError(`未知子命令：${command}（可用：init、sync）`);
   } catch (error) {
-    process.stderr.write(`dsh-trace: ${error.message}\n`);
+    process.stderr.write(`dsh-trace: ${redactSecrets(error.message)}\n`);
     process.exitCode = error instanceof UsageError ? 2 : 1;
   }
 }

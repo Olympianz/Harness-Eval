@@ -14,9 +14,13 @@ MAX_OUTPUT = 5 * 1024 * 1024
 STAGES = {"意图", "规划", "Skill", "Tool", "聚合", "验证"}
 
 
+def utf16_length(value):
+    return len(value.encode("utf-16-le", "surrogatepass")) // 2
+
+
 def text(value, label, maximum=240):
-    if not isinstance(value, str) or not value.strip() or len(value) > maximum:
-        raise ValueError(f"{label} must be a nonempty string (max {maximum})")
+    if not isinstance(value, str) or not value.strip() or utf16_length(value) > maximum:
+        raise ValueError(f"{label} must be a nonempty string (max {maximum} UTF-16 code units)")
     return value
 
 
