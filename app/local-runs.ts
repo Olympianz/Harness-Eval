@@ -8,8 +8,24 @@ function object(value: unknown): RecordValue {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw Error("需要 JSON 对象");
   return value as RecordValue;
 }
+function invalidText(value: string) {
+  if (value.includes("\u0000")) return true;
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = index + 1 < value.length ? value.charCodeAt(index + 1) : 0;
+      if (next < 0xdc00 || next > 0xdfff) return true;
+      index += 1;
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      return true;
+    }
+  }
+  return false;
+}
 function string(value: unknown, field: string, max = 240): string {
-  if (typeof value !== "string" || !value.trim() || value.length > max) throw Error("无效字段 " + field);
+  if (typeof value !== "string" || !value.trim() || value.length > max || invalidText(value)) {
+    throw Error("无效字段 " + field);
+  }
   return value;
 }
 function optionalName(value: unknown, field: string) {

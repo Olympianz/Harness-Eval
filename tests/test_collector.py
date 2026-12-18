@@ -72,3 +72,28 @@ class CollectorTests(unittest.TestCase):
         self.assertNotEqual(too_long.returncode, 0)
         boundary = self.collect("generic", SAMPLES/"generic.json", "--title", "😀" * 120)
         self.assertEqual(boundary.returncode, 0)
+
+    def test_nul_and_invalid_unicode_rejected_before_ingestion(self):
+        data = json.loads((SAMPLES/"generic.json").read_text())
+        data["steps"][0]["name"] = "bad\x00tool"
+        null_step = Path(self.tmp.name)/"nul-step.json"
+        null_step.write_text(json.dumps(data))
+        rejected_step = self.collect("generic", null_step, check=False)
+        self.assertNotEqual(rejected_step.returncode, 0)
+        self.assertIn("NUL", rejected_step.stderr)
+
+        data = json.loads((SAMPLES/"generic.json").read_text())
+        data["steps"][0]["name"] = "bad\ud800tool"
+        surrogate_step = Path(self.tmp.name)/"surrogate-step.json"
+        surrogate_step.write_text(json.dumps(data))
+        rejected_surrogate = self.collect("generic", surrogate_step, check=False)
+        self.assertNotEqual(rejected_surrogate.returncode, 0)
+        self.assertIn("valid Unicode", rejected_surrogate.stderr)
+
+        review = Path(self.tmp.name)/"nul-review.json"
+        review.write_text(json.dumps({"inputSummary": "summary\x00with-nul"}))
+        rejected_context = self.collect(
+            "generic", SAMPLES/"generic.json", "--context", str(review), check=False,
+        )
+        self.assertNotEqual(rejected_context.returncode, 0)
+        self.assertIn("NUL", rejected_context.stderr)

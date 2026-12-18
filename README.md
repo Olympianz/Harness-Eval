@@ -111,4 +111,4 @@ Codex、Hermes、OTLP/JSON 文件和自研 Agent 可以按项目接入。采集�
 
 ## 同步 DeepSeek Harness 会话
 
-本机 DeepSeek Harness 的 zstd 会话日志可以通过 `pnpm dsh:init`（首次配置）和 `pnpm dsh:sync` 一键转换并按项目上报；只导出已结束轮次，默认不上报对话正文、reasoning、工具参数和输出。首次配置（含企业 `/admin` 项目接入密钥）、Cloudflare Access、隐私说明和常见错误见 [DeepSeek Harness Trace 一键同步](docs/deepseek-harness.md)。
+本机 DeepSeek Harness 的 zstd 会话日志可以通过 `node tools/dsh-trace.mjs init`（首次配置，密钥仅通过环境变量或交互隐藏输入提供）和 `node tools/dsh-trace.mjs sync` 一键转换并按项目上报；只导出活动轮次窗口内已结束轮次，默认不上报对话正文、reasoning、工具参数和输出。首次配置（含企业 `/admin` 项目接入密钥）、Cloudflare Access、隐私说明和常见错误见 [DeepSeek Harness Trace 一键同步](docs/deepseek-harness.md)。

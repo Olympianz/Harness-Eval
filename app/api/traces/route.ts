@@ -40,7 +40,7 @@ async function readRun(request:Request) {
 
 export async function POST(request:Request) {
   const projectId = new URL(request.url).searchParams.get("project");
-  if (!projectId || projectId.length > 240) return reply(400,{error:"请提供目标项目 ID"});
+  if (!projectId || projectId.length > 240 || projectId.includes("\u0000")) return reply(400,{error:"请提供目标项目 ID"});
   const key = bearer(request);
   const enterprise = /^hei_[A-Za-z0-9_-]{43}$/.test(key);
   try {

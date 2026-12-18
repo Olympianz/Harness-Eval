@@ -19,8 +19,38 @@ const MAX_STEP_NAME = 500;
 const MAX_CONTEXT = 16000;
 const MAX_CHILD_OUTPUT = 10 * 1024 * 1024;
 const CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
+const NUL_CHAR = /\u0000/;
 const UNSENDABLE_CHARS = /[^\u0020-\u00ff]/;
 const PROJECT_ID_PATTERN = /^[\p{L}\p{N}_][\p{L}\p{N}._-]*$/u;
+const MAX_SAFE_DATE_MS = 8_640_000_000_000_000;
+const ISO_TIMESTAMP_PATTERN =
+  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(Z|[+-](\d{2}):(\d{2}))$/;
+const PUSH_FAILURE_PREFIX = "上报失败，本地文件保留。";
+const FIXED_PUSH_ERRORS = new Set([
+  "服务端回执无效",
+  "连接超时（已重试 4 次）",
+  "无法连接实验台（已重试 4 次）",
+  "连接中断（已重试 4 次）",
+  "本地文件读写失败",
+]);
+const FIXED_HTTP_DETAILS = new Map([
+  [301, "请求被重定向，检查 Access 服务令牌及项目密钥"],
+  [302, "请求被重定向，检查 Access 服务令牌及项目密钥"],
+  [303, "请求被重定向，检查 Access 服务令牌及项目密钥"],
+  [307, "请求被重定向，检查 Access 服务令牌及项目密钥"],
+  [308, "请求被重定向，检查 Access 服务令牌及项目密钥"],
+  [400, "请求被拒绝，请检查 Trace 字段"],
+  [401, "项目接入密钥或 Access 服务令牌无效"],
+  [403, "无权访问目标项目，请检查 Access 服务令牌及项目配置"],
+  [404, "目标项目不存在或接口不可用"],
+  [409, "相同来源和运行 ID 已存在，内容不一致"],
+  [413, "单条 Trace 超过 5 MiB 或工作区容量受限"],
+  [429, "请求过于频繁，请稍后重试"],
+  [500, "服务端内部错误"],
+  [502, "网关错误，服务暂不可用"],
+  [503, "服务或数据库暂不可用"],
+  [504, "网关超时，服务暂不可用"],
+]);
 
 const URL_KEYS = ["url", "HARNESS_EVAL_URL", "harnessEvalUrl"];
 const TOKEN_KEYS = ["token", "TRACE_INGEST_TOKEN", "traceIngestToken"];
@@ -31,7 +61,7 @@ const ORIGIN_KEYS = ["origin", "credentialOrigin"];
 const COMMAND_OPTIONS = {
   init: {
     boolean: new Set(["json"]),
-    value: new Set(["url", "project", "token", "client-id", "client-secret", "config"]),
+    value: new Set(["url", "project", "config"]),
   },
   sync: {
     boolean: new Set(["all", "local", "dry-run", "json"]),
@@ -43,8 +73,7 @@ const COMMAND_OPTIONS = {
 };
 
 const USAGE = `用法：
-  node tools/dsh-trace.mjs init [--url URL] [--project ID] [--token TOKEN]
-    [--client-id ID] [--client-secret SECRET] [--config PATH] [--json]
+  node tools/dsh-trace.mjs init [--url URL] [--project ID] [--config PATH] [--json]
   node tools/dsh-trace.mjs sync [--all | --session <id|path>] [--since TIME]
     [--project ID] [--case NAME] [--version NAME] [--outbox DIR] [--context FILE]
     [--local] [--dry-run] [--json] [--config PATH] [--sessions-root DIR]
@@ -52,6 +81,7 @@ const USAGE = `用法：
 环境变量（优先于配置文件）：
   HARNESS_EVAL_URL, TRACE_INGEST_TOKEN, PROJECT_ID,
   CF_ACCESS_CLIENT_ID, CF_ACCESS_CLIENT_SECRET
+密钥只能通过环境变量或交互终端的隐藏输入提供，不接受命令行明文密钥参数。
 配置文件默认路径：~/.config/harness-eval/dsh-trace.json（目录 0700、文件 0600）
 配置文件中的凭据绑定到 init 时的实验台 origin；切换地址后需重新 init
 或通过环境变量显式提供凭据。只接受上面列出的精确选项名；未知、重复、
@@ -83,12 +113,48 @@ function jsonEscapedContent(text, asciiOnly) {
   return encoded;
 }
 
+function unicodeEscapedContent(text, upper) {
+  let output = "";
+  for (const character of text) {
+    const codepoint = character.codePointAt(0);
+    if (codepoint <= 0xffff) {
+      const hex = codepoint.toString(16).padStart(4, "0");
+      output += `\\u${upper ? hex.toUpperCase() : hex}`;
+    } else {
+      const shifted = codepoint - 0x10000;
+      const high = (0xd800 + (shifted >> 10)).toString(16).padStart(4, "0");
+      const low = (0xdc00 + (shifted & 0x3ff)).toString(16).padStart(4, "0");
+      output += upper ? `\\u${high.toUpperCase()}\\u${low.toUpperCase()}`
+        : `\\u${high}\\u${low}`;
+    }
+  }
+  return output;
+}
+
+function htmlEscapedContent(text) {
+  return text
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#x27;");
+}
+
 function redactionVariants() {
   const key = JSON.stringify([...REDACTION_SECRETS].sort());
   if (redactionVariantsCache && redactionCacheKey === key) return redactionVariantsCache;
   const variants = new Set();
   for (const secret of REDACTION_SECRETS) {
-    for (const seed of new Set([secret, secret.trim()])) {
+    const seeds = new Set();
+    for (const rawSeed of new Set([secret, secret.trim()])) {
+      if (!rawSeed) continue;
+      seeds.add(rawSeed);
+      seeds.add(unicodeEscapedContent(rawSeed, false));
+      seeds.add(unicodeEscapedContent(rawSeed, true));
+      seeds.add(htmlEscapedContent(rawSeed));
+      if (rawSeed.includes("/")) seeds.add(rawSeed.replaceAll("/", "\\/"));
+    }
+    for (const seed of seeds) {
       if (!seed) continue;
       variants.add(seed);
       let level = new Set([seed]);
@@ -226,25 +292,39 @@ function configValue(config, keys) {
 function originOf(raw) {
   const value = str(raw);
   if (!value) return null;
+  let parsed;
   try {
-    return new URL(value).origin;
+    parsed = new URL(value);
   } catch {
     return null;
   }
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return null;
+  if (!parsed.hostname || !parsed.origin || parsed.origin === "null") return null;
+  return parsed.origin;
 }
 
-function configOriginOf(config, explicitOrigin) {
-  if (typeof explicitOrigin === "string" && explicitOrigin.trim()) {
-    const origin = originOf(explicitOrigin);
-    if (origin) return origin;
+function storedOriginOf(raw) {
+  if (typeof raw !== "string") return null;
+  const value = raw.trim();
+  if (!value) return null;
+  const origin = originOf(value);
+  // A stored credential origin must be exactly scheme://host[:port]; malformed
+  // values are reported as corruption instead of being repaired heuristically.
+  return origin === value ? origin : null;
+}
+
+function configOriginState(config) {
+  for (const key of ORIGIN_KEYS) {
+    if (!Object.hasOwn(config, key)) continue;
+    const origin = storedOriginOf(config[key]);
+    return origin
+      ? { present: true, corrupt: false, origin }
+      : { present: true, corrupt: true, origin: null };
   }
-  const stored = configValue(config, ORIGIN_KEYS);
-  if (stored) {
-    const origin = originOf(stored);
-    if (origin) return origin;
-  }
+  // Legacy configs without an explicit origin derive it from the stored URL.
   const configUrl = configValue(config, URL_KEYS);
-  return configUrl ? originOf(configUrl) : null;
+  const origin = configUrl ? originOf(configUrl) : null;
+  return { present: false, corrupt: false, origin };
 }
 
 function readConfig(filePath) {
@@ -374,7 +454,8 @@ function resolveEffectiveConfig(fileConfig, projectOverride) {
   const configUrl = configValue(fileConfig, URL_KEYS);
   const url = envUrl || configUrl;
   const urlOrigin = originOf(url);
-  const configOrigin = configOriginOf(fileConfig);
+  const originState = configOriginState(fileConfig);
+  const configOrigin = originState.origin;
   const envToken = str(env.TRACE_INGEST_TOKEN);
   const configToken = configValue(fileConfig, TOKEN_KEYS);
   const envCfClientId = str(env.CF_ACCESS_CLIENT_ID);
@@ -382,19 +463,23 @@ function resolveEffectiveConfig(fileConfig, projectOverride) {
   const envCfClientSecret = str(env.CF_ACCESS_CLIENT_SECRET);
   const configCfClientSecret = configValue(fileConfig, CF_SECRET_KEYS);
   const configHasCreds = Boolean(configToken || configCfClientId || configCfClientSecret);
-  const credsBound = Boolean(configHasCreds && configOrigin && urlOrigin && configOrigin === urlOrigin);
-  const originChanged = Boolean(configHasCreds && configOrigin && urlOrigin && configOrigin !== urlOrigin);
-  const originUnbound = Boolean(configHasCreds && !configOrigin);
+  const configOriginCorrupt = Boolean(configHasCreds && originState.corrupt);
+  const credsBound = Boolean(configHasCreds && !originState.corrupt && configOrigin && urlOrigin &&
+    configOrigin === urlOrigin);
+  const originChanged = Boolean(configHasCreds && !originState.corrupt && configOrigin && urlOrigin &&
+    configOrigin !== urlOrigin);
+  const originUnbound = Boolean(configHasCreds && !originState.corrupt && !configOrigin);
   const projectId = projectOverride !== undefined
     ? projectOverride
     : (str(env.PROJECT_ID) || configValue(fileConfig, ["projectId", "project", "PROJECT_ID"]));
   const token = envToken || (credsBound ? configToken : "");
   const cfAccessClientId = envCfClientId || (credsBound ? configCfClientId : "");
   const cfAccessClientSecret = envCfClientSecret || (credsBound ? configCfClientSecret : "");
-  const missingExplicit = originChanged || originUnbound
-    ? ((Boolean(configToken) && !envToken) ||
-       (Boolean(configCfClientId || configCfClientSecret) && !(envCfClientId && envCfClientSecret)))
-    : false;
+  const missingExplicit = configOriginCorrupt ||
+    ((originChanged || originUnbound)
+      ? ((Boolean(configToken) && !envToken) ||
+         (Boolean(configCfClientId || configCfClientSecret) && !(envCfClientId && envCfClientSecret)))
+      : false);
   return {
     url,
     token,
@@ -405,6 +490,7 @@ function resolveEffectiveConfig(fileConfig, projectOverride) {
     configOrigin,
     configHasCreds,
     credsBound,
+    configOriginCorrupt,
     originChanged,
     originUnbound,
     missingExplicit,
@@ -415,6 +501,9 @@ function resolveEffectiveConfig(fileConfig, projectOverride) {
 }
 
 function credentialOriginError(effective) {
+  if (effective.configOriginCorrupt) {
+    return new UsageError("配置文件中的 origin 已损坏，无法验证凭据绑定，不会回退使用旧凭据。请重新运行 node tools/dsh-trace.mjs init");
+  }
   const binding = effective.configOrigin
     ? `配置文件中的凭据绑定于 ${effective.configOrigin}，当前实验台地址为 ${effective.urlOrigin || "（未配置）"}`
     : "配置文件中的凭据未绑定到当前实验台地址";
@@ -476,7 +565,8 @@ async function runInit(args) {
   const configPath = configPathFrom(args.config);
   const existing = readConfig(configPath);
   const env = process.env;
-  const existingOrigin = configOriginOf(existing);
+  const existingOriginState = configOriginState(existing);
+  const existingOrigin = existingOriginState.corrupt ? null : existingOriginState.origin;
   registerSecrets(
     configValue(existing, TOKEN_KEYS),
     configValue(existing, CF_ID_KEYS),
@@ -484,16 +574,13 @@ async function runInit(args) {
     str(env.TRACE_INGEST_TOKEN),
     str(env.CF_ACCESS_CLIENT_ID),
     str(env.CF_ACCESS_CLIENT_SECRET),
-    str(args.token),
-    str(args.clientId),
-    str(args.clientSecret),
   );
   let url = str(args.url) || str(env.HARNESS_EVAL_URL) || configValue(existing, URL_KEYS);
-  let token = str(args.token);
+  let token = "";
   const explicitProject = args.project !== undefined;
   let projectId = explicitProject ? str(args.project) : "";
-  let clientId = str(args.clientId);
-  let clientSecret = str(args.clientSecret);
+  let clientId = "";
+  let clientSecret = "";
 
   if (process.stdin.isTTY && !url) {
     url = (await promptRaw("实验台地址 HARNESS_EVAL_URL: ", false)).trim();
@@ -501,7 +588,7 @@ async function runInit(args) {
   if (!url) throw new UsageError("缺少 HARNESS_EVAL_URL：请通过环境变量、参数或交互输入提供");
   url = validateUrl(url);
   const origin = new URL(url).origin;
-  const sameOrigin = Boolean(existingOrigin && existingOrigin === origin);
+  const sameOrigin = Boolean(existingOrigin && !existingOriginState.corrupt && existingOrigin === origin);
 
   token = token || str(env.TRACE_INGEST_TOKEN) || (sameOrigin ? configValue(existing, TOKEN_KEYS) : "");
   clientId = clientId || str(env.CF_ACCESS_CLIENT_ID) || (sameOrigin ? configValue(existing, CF_ID_KEYS) : "");
@@ -524,7 +611,12 @@ async function runInit(args) {
   }
 
   token = str(token);
-  if (!token) throw new UsageError("缺少 TRACE_INGEST_TOKEN：请通过环境变量、参数或交互输入提供");
+  if (!token) {
+    if (existingOriginState.corrupt) {
+      throw new UsageError("配置文件中的 origin 已损坏，不能复用旧凭据；请通过环境变量 TRACE_INGEST_TOKEN 或交互输入重新提供凭据后重新运行 init");
+    }
+    throw new UsageError("缺少 TRACE_INGEST_TOKEN：请通过环境变量或交互输入提供");
+  }
   projectId = explicitProject
     ? explicitProjectId(projectId)
     : explicitProjectId(str(projectId) || DEFAULT_PROJECT);
@@ -621,10 +713,39 @@ function parseCli(argv) {
 
 function eventTime(event) {
   const raw = event.time ?? event.timestamp;
-  if (typeof raw === "number" && Number.isFinite(raw) && raw >= 0) return raw;
-  if (typeof raw === "string" && raw.trim()) {
-    const parsed = Date.parse(raw);
-    if (Number.isFinite(parsed) && parsed >= 0) return parsed;
+  if (typeof raw === "number") {
+    if (!Number.isSafeInteger(raw) || raw < 0 || raw > MAX_SAFE_DATE_MS) return null;
+    return raw;
+  }
+  if (typeof raw === "string") {
+    const value = raw.trim();
+    const match = ISO_TIMESTAMP_PATTERN.exec(value);
+    if (!match) return null;
+    const year = Number(match[1]);
+    const month = Number(match[2]);
+    const day = Number(match[3]);
+    const hour = Number(match[4]);
+    const minute = Number(match[5]);
+    const second = Number(match[6]);
+    const fraction = match[7] || "";
+    const zone = match[8];
+    if (year < 1970 || year > 9999 || month < 1 || month > 12 || day < 1 || day > 31 ||
+        hour > 23 || minute > 59 || second > 59) return null;
+    const calendar = new Date(Date.UTC(year, month - 1, day));
+    if (calendar.getUTCFullYear() !== year || calendar.getUTCMonth() !== month - 1 ||
+        calendar.getUTCDate() !== day) return null;
+    let offsetMs = 0;
+    if (zone !== "Z") {
+      const offsetHour = Number(match[9]);
+      const offsetMinute = Number(match[10]);
+      if (offsetHour > 14 || offsetMinute > 59 || (offsetHour === 14 && offsetMinute > 0)) return null;
+      offsetMs = (zone[0] === "+" ? 1 : -1) * (offsetHour * 60 + offsetMinute) * 60_000;
+    }
+    const milliseconds = fraction ? Number((fraction + "000").slice(0, 3)) : 0;
+    const utc = Date.UTC(year, month - 1, day, hour, minute, second, milliseconds);
+    const parsed = utc - offsetMs;
+    if (!Number.isSafeInteger(parsed) || parsed < 0 || parsed > MAX_SAFE_DATE_MS) return null;
+    return parsed;
   }
   return null;
 }
@@ -725,9 +846,6 @@ function parseSession(filePath) {
   let eventSessionId = "";
   let selectionModel = "";
   let pendingHeaderModel = "";
-  const preStartHeaders = new Map();
-  const preStartSelections = new Map();
-  const pendingEventsByTurn = new Map();
   const turnsByNumber = new Map();
   const activeTurns = new Set();
   const turnOrder = [];
@@ -758,19 +876,16 @@ function parseSession(filePath) {
       }
       const turn = {
         turn: turnNumber,
-        events: [event, ...(pendingEventsByTurn.get(turnNumber) || [])],
+        // Only events observed inside the active turn window are collected.
+        events: [event],
         ended: false,
         reasonKind: null,
         startTime: eventTime(event),
         endTime: null,
-        headerModel: preStartHeaders.get(turnNumber) || "",
-        selectionModel: preStartSelections.get(turnNumber) || "",
+        headerModel: pendingHeaderModel,
+        selectionModel: "",
         inheritedModel: selectionModel,
       };
-      preStartHeaders.delete(turnNumber);
-      preStartSelections.delete(turnNumber);
-      pendingEventsByTurn.delete(turnNumber);
-      if (!turn.headerModel) turn.headerModel = pendingHeaderModel;
       pendingHeaderModel = "";
       turnsByNumber.set(turnNumber, turn);
       activeTurns.add(turn);
@@ -801,8 +916,6 @@ function parseSession(filePath) {
         if (turn && !turn.ended) {
           turn.headerModel = model;
           turn.events.push(event);
-        } else if (!turn) {
-          preStartHeaders.set(explicitTurn, model);
         }
         continue;
       }
@@ -824,8 +937,6 @@ function parseSession(filePath) {
         if (turn && !turn.ended) {
           turn.selectionModel = model;
           turn.events.push(event);
-        } else if (!turn) {
-          preStartSelections.set(explicitTurn, model);
         }
         continue;
       }
@@ -841,10 +952,7 @@ function parseSession(filePath) {
     if (explicitTurn !== null) {
       const turn = turnsByNumber.get(explicitTurn);
       if (turn && !turn.ended) turn.events.push(event);
-      else if (!turn) {
-        if (!pendingEventsByTurn.has(explicitTurn)) pendingEventsByTurn.set(explicitTurn, []);
-        pendingEventsByTurn.get(explicitTurn).push(event);
-      }
+      // Events before turn/start or after turn/end never enter any turn.
       continue;
     }
     // Events without any turn marker are only safe to attach to a single active turn.
@@ -1050,6 +1158,10 @@ function parseSince(raw) {
   const value = String(raw).trim();
   if (!value) throw new UsageError("--since 不能为空");
   if (/^\d{10,16}$/.test(value)) return Number(value);
+  if (/^\d+$/.test(value)) throw new UsageError(`无效的 --since 时间：${raw}（毫秒时间戳至少 10 位，或使用 ISO 时间）`);
+  if (!/^\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2}))?$/.test(value)) {
+    throw new UsageError(`无效的 --since 时间：${raw}`);
+  }
   const parsed = Date.parse(value);
   if (!Number.isFinite(parsed)) throw new UsageError(`无效的 --since 时间：${raw}`);
   return parsed;
@@ -1078,6 +1190,9 @@ function validateContextFile(filePath) {
     const value = data[field];
     if (typeof value !== "string" || !value.trim()) {
       throw new UsageError(`--context 的 ${field} 必须是非空字符串`);
+    }
+    if (NUL_CHAR.test(value)) {
+      throw new UsageError(`--context 的 ${field} 不能包含 NUL 字符（数据库不接受）`);
     }
     if (hasUnpairedSurrogate(value)) {
       throw new UsageError(`--context 的 ${field} 包含无效的 Unicode 字符`);
@@ -1115,6 +1230,7 @@ function validateExportForCollection(exported, options) {
   const fail = (message) => { throw new Error(message); };
   const checkText = (value, label, maximum = MAX_TEXT) => {
     if (typeof value !== "string" || !value.trim()) fail(`${label} 不能为空`);
+    if (NUL_CHAR.test(value)) fail(`${label} 不能包含 NUL 字符（数据库不接受）`);
     if (hasUnpairedSurrogate(value)) fail(`${label} 包含无效的 Unicode 字符`);
     if (value.length > maximum) {
       fail(`${label} 不能超过 ${maximum} 个字符（按服务端 JS 长度校验）`);
@@ -1170,13 +1286,53 @@ function validateExportForCollection(exported, options) {
   }
 }
 
-function childError(result, fallback) {
-  if (result.error) return redactSecrets(result.error.message);
-  const stderr = (result.stderr || "").trim();
-  if (stderr) return redactSecrets(stderr);
-  const stdout = (result.stdout || "").trim();
-  if (stdout) return redactSecrets(stdout);
-  return redactSecrets(`${fallback}（退出码 ${result.status}）`);
+function fixedHttpSummary(code) {
+  const detail = FIXED_HTTP_DETAILS.get(code);
+  return detail ? `HTTP ${code} ${detail}` : `HTTP ${code}`;
+}
+
+function exitSummary(fallback, result) {
+  if (result.error) return `${fallback}（无法启动）`;
+  if (result.signal) return `${fallback}（被信号终止）`;
+  const code = typeof result.status === "number" ? result.status : "未知";
+  return `${fallback}（退出码 ${code}）`;
+}
+
+function collectFailureMessage(result) {
+  return redactSecrets(exitSummary("collect-trace.py 失败", result));
+}
+
+function pushFailureMessage(result) {
+  if (result.error) return "push-trace.py 无法启动";
+  if (result.signal) return "push-trace.py 被信号终止";
+  const stderr = typeof result.stderr === "string" ? result.stderr : "";
+  const line = stderr.split(/\r?\n/).find((entry) => entry.startsWith(PUSH_FAILURE_PREFIX));
+  if (line) {
+    const summary = line.slice(PUSH_FAILURE_PREFIX.length).trim();
+    const match = /^HTTP ([1-5]\d{2})(?: |$)/.exec(summary);
+    if (match) return fixedHttpSummary(Number(match[1]));
+    if (FIXED_PUSH_ERRORS.has(summary)) return summary;
+  }
+  return redactSecrets(exitSummary("push-trace.py 失败", result));
+}
+
+function sanitizeReceipt(value) {
+  if (!isPlainObject(value)) return null;
+  const status = value.status;
+  if (status !== "created" && status !== "duplicate") return null;
+  const receipt = { status };
+  if (Object.hasOwn(value, "id")) {
+    const id = value.id;
+    if (typeof id !== "string" || !id || id.length > MAX_TEXT || CONTROL_CHARS.test(id) ||
+        hasUnpairedSurrogate(id)) return null;
+    receipt.id = redactSecrets(id);
+  }
+  if (Object.hasOwn(value, "revision")) {
+    const revision = value.revision;
+    if (typeof revision !== "number" || !Number.isSafeInteger(revision) || revision < 0) return null;
+    receipt.revision = revision;
+  }
+  return receipt;
 }
 
 function runSync(args) {
@@ -1227,6 +1383,7 @@ function runSync(args) {
   let url;
   let token;
   if (!local && !dryRun) {
+    if (effective.configOriginCorrupt) throw credentialOriginError(effective);
     url = validateUrl(effective.url);
     if (effective.missingExplicit) throw credentialOriginError(effective);
     token = str(effective.token);
@@ -1280,7 +1437,7 @@ function runSync(args) {
       let exported;
       try {
         exported = exportTurn(session, turn, { caseOverride, versionOverride });
-        if (dryRun) validateExportForCollection(exported, { projectId, context: contextData });
+        validateExportForCollection(exported, { projectId, context: contextData });
       } catch (error) {
         failed += 1;
         const message = redactSecrets(error.message);
@@ -1325,7 +1482,7 @@ function runSync(args) {
         maxBuffer: MAX_CHILD_OUTPUT,
       });
       if (collectResult.error || collectResult.status !== 0) {
-        const message = childError(collectResult, "collect-trace.py 失败");
+        const message = collectFailureMessage(collectResult);
         failed += 1;
         const item = makeItem(exported, "failed", { error: message });
         items.push(item);
@@ -1366,21 +1523,30 @@ function runSync(args) {
         maxBuffer: MAX_CHILD_OUTPUT,
       });
       if (pushResult.error || pushResult.status !== 0) {
-        const message = childError(pushResult, "push-trace.py 失败");
+        const message = pushFailureMessage(pushResult);
         failed += 1;
         const item = makeItem(exported, "failed", { file: traceFile, error: message });
         items.push(item);
         if (!json) process.stderr.write(`[失败] ${exported.run.runId}：${message}（已保留 ${traceFile}）\n`);
         continue;
       }
-      let receipt = null;
+      let rawReceipt = null;
       try {
         const lines = (pushResult.stdout || "").trim().split(/\r?\n/).filter(Boolean);
-        if (lines.length) receipt = JSON.parse(lines[lines.length - 1]);
+        if (lines.length) rawReceipt = JSON.parse(lines[lines.length - 1]);
       } catch {
-        receipt = null;
+        rawReceipt = null;
       }
-      const status = receipt?.status === "duplicate" ? "duplicate" : "created";
+      const receipt = sanitizeReceipt(rawReceipt);
+      if (!receipt) {
+        const message = "服务端回执无效";
+        failed += 1;
+        const item = makeItem(exported, "failed", { file: traceFile, error: message });
+        items.push(item);
+        if (!json) process.stderr.write(`[失败] ${exported.run.runId}：${message}（已保留 ${traceFile}）\n`);
+        continue;
+      }
+      const status = receipt.status;
       exportedCount += 1;
       const item = makeItem(exported, status, { file: traceFile, receipt });
       items.push(item);

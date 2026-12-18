@@ -69,6 +69,8 @@ with tempfile.TemporaryDirectory() as tmp:
     assert api("POST",route,agent,dict(first,projectId="two"))[0]==400
     assert api("GET","/api/workspace",agent)[0]==401
     assert api("POST",route,agent,dict(first,steps="bad"))[0]==400
+    assert api("POST",route,agent,dict(first,steps=[{"stage":"Tool","name":"bad\u0000tool","status":"ok"}]))[0]==400
+    assert api("POST",route,agent,dict(first,runId="nul-summary",inputSummary="bad\u0000summary"))[0]==400
     original=api("GET","/api/workspace",ui)[1]
     def send(i):
         return api("POST",route,agent,dict(first,runId="parallel-"+str(i%4)))[0]
@@ -88,9 +90,12 @@ with tempfile.TemporaryDirectory() as tmp:
     assert api("PUT","/api/workspace",ui,saved)[0]==200
     assert api("POST",route,agent,first)[1]["status"]=="duplicate"
     dsh_replay=json.loads(subprocess.check_output(["node","tools/dsh-trace.mjs","sync","--session",str(session_file),"--project",project,"--outbox",tmp,"--json"],env=dsh_env,text=True))
-    assert dsh_replay["ok"] is True and all(item["status"]=="duplicate" for item in dsh_replay["items"]),dsh_replay
+    assert dsh_replay["ok"] is True and len(dsh_replay["items"])==1,dsh_replay
+    assert dsh_replay["items"][0]["status"]=="duplicate" and dsh_replay["items"][0]["runId"]=="sess-e2e-turn-1",dsh_replay
     final=api("GET","/api/workspace",ui)[1]
     assert final["revision"]==11 and any(r["note"]=="human label" for r in final["data"]["projects"][0]["rows"])
-    final_dsh_row=next(r for r in final["data"]["projects"][0]["rows"] if r["origin"]["source"]=="deepseek-harness" and r["origin"]["runId"]=="sess-e2e-turn-1")
+    final_dsh_rows=[r for r in final["data"]["projects"][0]["rows"] if r["origin"]["source"]=="deepseek-harness" and r["origin"]["runId"]=="sess-e2e-turn-1"]
+    assert len(final_dsh_rows)==1,final_dsh_rows
+    final_dsh_row=final_dsh_rows[0]
     assert final_dsh_row["note"]=="dsh human label" and final_dsh_row["inDataset"] is True and final_dsh_row["success"] is False,final_dsh_row
 print("PASS 4 CLI adapters + DSH zstd sync end-to-end, real API/PG receipts, replay, conflict, isolation, concurrency, stale UI writes, annotation preservation.")

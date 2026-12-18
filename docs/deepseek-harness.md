@@ -36,7 +36,7 @@ export TRACE_INGEST_TOKEN='你的项目接入密钥'
 node tools/dsh-trace.mjs init
 ```
 
-也可以直接运行 `pnpm dsh:init` 按提示输入。`init` 默认写入 `~/.config/harness-eval/dsh-trace.json`；默认专用配置目录 `~/.config/harness-eval` 若已存在会被纠正为 `0700`，通过 `--config` 新创建的专用目录设为 `0700`，但**不会修改**已有自定义/共享目录的权限；配置文件本身始终为 `0600`。`init` 只输出配置路径和非敏感字段，不打印密钥。配置 JSON 的字段为：
+也可以直接运行 `node tools/dsh-trace.mjs init` 按提示输入；未在交互终端中提供的密钥项会以不回显方式提示输入。`init` 默认写入 `~/.config/harness-eval/dsh-trace.json`；默认专用配置目录 `~/.config/harness-eval` 若已存在会被纠正为 `0700`，通过 `--config` 新创建的专用目录设为 `0700`，但**不会修改**已有自定义/共享目录的权限；配置文件本身始终为 `0600`。`init` 只输出配置路径和非敏感字段，不打印密钥。配置 JSON 的字段为：
 
 ```json
 {
@@ -49,34 +49,34 @@ node tools/dsh-trace.mjs init
 }
 ```
 
-`origin` 记录 `init` 时的服务地址源（scheme + host + port）。配置文件里的 Bearer Token 和 Cloudflare Access 凭据只绑定到该 origin：如果之后只修改 `HARNESS_EVAL_URL` 指向另一个地址，`sync` 会拒绝把旧凭据发给新服务器并报错，提示重新运行 `init`，或通过环境变量显式提供新地址所需的凭据；在交互终端中重新 `init` 新地址时也需要重新提供凭据。未配置 `origin` 的旧配置按其中的 `url` 推导绑定地址；无法绑定地址的配置凭据不会被使用。
+`origin` 记录 `init` 时的服务地址源（scheme + host + port）。配置文件里的 Bearer Token 和 Cloudflare Access 凭据只绑定到该 origin：如果之后只修改 `HARNESS_EVAL_URL` 指向另一个地址，`sync` 会拒绝把旧凭据发给新服务器并报错，提示重新运行 `init`，或通过环境变量显式提供新地址所需的凭据；在交互终端中重新 `init` 新地址时也需要重新提供凭据。未配置 `origin` 的旧配置按其中的 `url` 推导绑定地址；**配置中存在但已损坏或不符合 origin 格式的 `origin` 不会回退到 `url` 或复用旧凭据**，`sync` 会安全失败并提示重新运行 `init`，重新 `init` 时也必须提供新凭据。无法绑定地址的配置凭据不会被使用。
 
-不要在共享终端命令行中直接传 `--token`，以免进入 shell 历史；交互输入或环境变量更安全。`init` 也支持 `--url`、`--project`、`--token`、`--client-id`、`--client-secret`、`--config`、`--json` 参数。
+密钥只能通过环境变量或交互终端的隐藏输入提供，`init` **不接受** `--token`、`--client-id`、`--client-secret` 等命令行明文密钥参数（传入会直接以退出码 2 拒绝且不回显值）。`init` 只支持 `--url`、`--project`、`--config`、`--json`。由于 `pnpm run` 会在执行前打印完整命令行参数，`package.json` 不再提供会暴露参数的 `pnpm dsh:init` / `pnpm dsh:sync` 别名，统一使用 `node tools/dsh-trace.mjs ...`。
 
 ## 同步本机会话
 
 ```bash
 # 同步全部会话中所有已结束轮次（未指定 --all / --session 时默认等价于 --all）
-pnpm dsh:sync --all
+node tools/dsh-trace.mjs sync --all
 
 # 只同步一个会话：可用会话 ID、会话目录或 session.v4.jsonl.zstd 路径
-pnpm dsh:sync --session <session-id>
-pnpm dsh:sync --session ~/.dsh/sessions/<workspace>/<session-id>/session.v4.jsonl.zstd
+node tools/dsh-trace.mjs sync --session <session-id>
+node tools/dsh-trace.mjs sync --session ~/.dsh/sessions/<workspace>/<session-id>/session.v4.jsonl.zstd
 
 # 只看会导出什么，不写文件也不上报
-pnpm dsh:sync --all --dry-run --json
+node tools/dsh-trace.mjs sync --all --dry-run --json
 
 # 只生成本地 .trace.json，不上报
-pnpm dsh:sync --session <id> --local --outbox /tmp/dsh-outbox
+node tools/dsh-trace.mjs sync --session <id> --local --outbox /tmp/dsh-outbox
 ```
 
-`pnpm dsh:sync --all` 等价于 `node tools/dsh-trace.mjs sync --all`。参数解析是严格模式：只接受下表列出的精确选项名（不接受 `--dryRun`、`--projectId`、`--dry_run` 等变体），未知参数或拼写错误（例如 `--sesion`）、空值（例如 `--project=`、`--outbox=""`）、缺少参数值、给布尔参数赋值（例如 `--dry-run=1`）、任意选项重复（例如 `--dry-run --dry-run`）都会直接以退出码 2 失败；非法参数绝不会静默回退到默认项目或触发上传。`--local` / `--dry-run` 一旦生效，后续任何参数都不能覆盖它。常用参数：
+参数解析是严格模式：只接受下表列出的精确选项名（不接受 `--dryRun`、`--projectId`、`--dry_run` 等变体），未知参数或拼写错误（例如 `--sesion`）、空值（例如 `--project=`、`--outbox=""`）、缺少参数值、给布尔参数赋值（例如 `--dry-run=1`）、任意选项重复（例如 `--dry-run --dry-run`）都会直接以退出码 2 失败；非法参数绝不会静默回退到默认项目或触发上传。`--local` / `--dry-run` 一旦生效，后续任何参数都不能覆盖它。常用参数：
 
 | 参数 | 说明 |
 |---|---|
 | `--all` | 同步 `$DSH_HOME/sessions`（默认 `~/.dsh/sessions`）下的全部会话；与 `--session` 互斥 |
 | `--session <id\|path>` | 只同步指定会话；`id` 匹配会话目录名，也可以直接给目录或 `.zstd` 文件路径 |
-| `--since <时间>` | 只导出结束时间不早于该时间的轮次；支持 ISO 时间（如 `2026-12-18`、`2026-12-18T10:00:00Z`）或毫秒时间戳 |
+| `--since <时间>` | 只导出结束时间不早于该时间的轮次；支持 ISO 时间（如 `2026-12-18`、`2026-12-18T10:00:00Z`）或至少 10 位的毫秒时间戳；短数字不会被当作年份解析 |
 | `--project <ID>` | 覆盖配置/环境变量中的项目 ID |
 | `--case <名称>` | 显式覆盖默认 `caseId`（默认会话 ID）；应用于本次选中的所有轮次 |
 | `--version <名称>` | 显式覆盖默认 `version`（默认取该轮实际生效的模型名）；应用于本次选中的所有轮次 |
@@ -102,7 +102,7 @@ pnpm dsh:sync --session <id> --local --outbox /tmp/dsh-outbox
 ### 幂等、outbox 与重试
 
 - 每条已结束轮次生成一份 `.trace.json`，文件名为 `sha256(projectId, source, runId)`，写入后不会覆盖已有文件。
-- `runId` 固定为 `<session-id>-turn-<n>`，重复运行不会改变命中文件；上报复用 `tools/push-trace.py`，服务端返回 `created` 或 `duplicate`，不会产生重复 Trace，已有人工标注会保留。
+- `runId` 固定为 `<session-id>-turn-<n>`，重复运行不会改变命中文件；上报复用 `tools/push-trace.py`，成功回执只解析并输出白名单字段 `status`（`created`/`duplicate`）、`id`（可选，字符串且长度/字符受校验）与 `revision`（可选，非负安全整数），其余服务端字段一律丢弃，不会产生重复 Trace，已有人工标注会保留。
 - 已结束轮次的 `caseId`、`version`、`title`、步骤、Token、耗时只由该轮事件和该轮实际生效的模型决定。会话之后追加新轮次，或 `session/title`、后续 `model/selection` 发生变化，不会改写旧轮次已生成的 Trace；因此同一 `runId` 重跑不会触发本地内容冲突或服务端 `409`。`version` 只取该轮实际生效的模型（优先该轮 `request/header`，其次该轮 `model/selection`，再其次进入该轮前生效的选择），不会回退到之后轮次的最新模型。
 - 上报失败（网络、401/403/409/413/503 等）时，本地 `.trace.json` 留在 outbox 中，命令以非零退出码结束；即使之后会话追加了新轮次、标题或模型变化，重新运行同一 `sync` 命令也会复用旧文件并重试成功。成功上报的文件也会保留在 outbox，便于核对或离线导入。
 - 如果同一项目、来源、`runId` 的内容仍发生变化（例如手工修改 `--case`/`--version` 后重跑同一会话），本地采集器不会覆盖已有文件并会报错；服务端对已存在的相同标识但内容不同会返回 `409`，请核对源会话和显式参数，不要手工改写已有 Trace。
@@ -116,15 +116,15 @@ pnpm dsh:sync --session <id> --local --outbox /tmp/dsh-outbox
 | `state` | `turn/end.data.reason.kind` 精确匹配已知值：`completed`/`complete`/`success`/`successful`/`ok`/`done` → `completed`；`interrupted`/`interrupt`/`cancelled`/`canceled`/`cancel`/`aborted`/`abort`/`stopped`/`stop` → `interrupted`；缺失、非字符串或任何其他异常原因 → 保守记为 `failed`（不做子串猜测） |
 | `steps` | 严格按该轮事件过滤后，按 `tool/call` 顺序生成 `{stage:"Tool", name, status}`；`tool/result` 通过 `callId` 与 `toolCallId` 配对，`message.isError === true` 记为 `error`，否则为 `ok`；同轮重复 `callId` 按出现顺序一一配对，没有结果的调用记为 `error` |
 | `tokens` | 只汇总该轮所有 `assistant/message` 的 `usage.totalTokens`；该轮没有该字段时省略 |
-| `durationMs` | 仅当 `turn/start` 与 `turn/end` 都有合法时间戳且结束时间不早于开始时间时，取两者毫秒差；任一缺失、非法或时间倒序时保守省略 |
+| `durationMs` | 仅当 `turn/start` 与 `turn/end` 都有合法时间戳且结束时间不早于开始时间时，取两者毫秒差；数值时间戳必须是 `0` 到 JavaScript 最大日期范围（`8640000000000000`）内的安全整数毫秒，字符串只接受带时区的完整 ISO-8601 时间（如 `2026-12-18T10:00:00Z` / `+02:00`），短数字字符串（如 `"2026"`）或宽松日期格式不会被当作年份解析；任一缺失、非法或时间倒序时保守省略 |
 | `caseId` | 默认取稳定的会话 ID（`session` 事件 ID，缺失时取会话目录名）；不使用可能变化的 `session/title`；`--case` 可显式覆盖 |
 | `version` | 默认取该轮实际生效的模型：优先该轮 `request/header`，其次该轮 `model/selection`，再其次进入该轮前生效的选择；`--version` 可显式覆盖 |
 | `title` | 自动生成 `DeepSeek Harness · <caseId> · turn <n>`；默认 `caseId` 是会话 ID，因此标题默认不包含会话标题或对话正文 |
 | `projectId` | `--project` > `PROJECT_ID` 环境变量 > 配置文件，默认 `default` |
 
-只处理 `turn/start` ~ `turn/end` 之间完整的轮次；尚未结束的轮次不会导出。事件按 `turn` 编号严格归属：交错轮次中其他轮次的消息、工具结果不会影响当前轮的 Token、状态和步骤；没有匹配轮次的异常 `turn/end` 不会误关闭其他轮次，未知/缺失结束原因的已结束轮次按 `failed` 处理。`--case` / `--version` 是显式覆盖，只改变本次生成的 Trace 字段，不修改原始会话。
+只处理 `turn/start` ~ `turn/end` 之间完整的轮次；尚未结束的轮次不会导出。事件严格按活动轮次窗口收集：`turn/start` 之前或已结束轮次 `turn/end` 之后的事件（含带 `turn` 编号的 Token、工具调用/结果、请求头或模型选择）会被忽略，绝不会挂接到任何轮次；交错轮次中其他轮次的消息、工具结果不会影响当前轮的 Token、状态和步骤；没有匹配轮次的异常 `turn/end` 不会误关闭其他轮次，未知/缺失结束原因的已结束轮次按 `failed` 处理。`--case` / `--version` 是显式覆盖，只改变本次生成的 Trace 字段，不修改原始会话。
 
-本地字段校验与服务端 `app/local-runs.ts` 保持一致（按 JavaScript UTF-16 长度计算）：`caseId`、`version`、`title`、`source`、`runId` 最长 240，步骤名最长 500，`steps` 最多 5000 项，单份输出最多 5 MiB，`inputSummary`/`outputSummary` 最长 16000。超长、含控制字符或含无效 Unicode（未配对代理项）的显式参数和字段会在本地直接报错，不会生成服务端必然拒绝的 Trace；`--dry-run` 也会执行同样的完整校验。
+本地字段校验与服务端 `app/local-runs.ts`、`app/api/traces/route.ts` 及 PostgreSQL/JSONB 可接受规则保持一致（按 JavaScript UTF-16 长度计算）：`caseId`、`version`、`title`、`source`、`runId` 最长 240，步骤名最长 500，`steps` 最多 5000 项，单份输出最多 5 MiB，`inputSummary`/`outputSummary` 最长 16000；任何要入库的字符串（含工具名、步骤名、摘要与会话派生字段）含有 PostgreSQL/JSONB 不接受的 NUL（`U+0000`）或未配对代理项时都会在本地直接报错，服务端对 `\u0000` 返回 400 而不是触发数据库 503。超长、含控制字符或含无效 Unicode 的显式参数和字段同样在本地直接报错，不会生成服务端必然拒绝的 Trace；`--dry-run` 与真实生成（`--local`/上报）执行同一套完整校验，预演通过的内容实际入库不会因字段字符失败。
 
 会话日志解析失败（无法解压、任意非空行不是有效 JSON/事件对象、事件缺少有效 `type`、`data` 不是对象、重复 `turn/start`、`turn` 编号缺失/非法或 `turn/end` 缺少有效轮号等）时，该会话明确记为失败并以非零退出码结束，不会生成半成品 Trace；错误信息只包含文件名和行号，不回显日志内容。只有轮号合法且匹配当前未结束轮次的 `turn/end` 才能结束对应轮次；合法的错配 `turn/end` 会被忽略而不会误关闭其他轮次。
 
@@ -148,7 +148,7 @@ pnpm dsh:sync --session <id> --local --outbox /tmp/dsh-outbox
 3. 通过环境变量或 `dsh-trace init` 配置 `CF_ACCESS_CLIENT_ID` 与 `CF_ACCESS_CLIENT_SECRET`，两项必须同时存在。
 4. `tools/push-trace.py` 不会跟随重定向，避免把服务令牌转发到登录页。出现 `301/302/303/307/308` 或 `401/403` 时，请检查服务令牌、策略以及项目接入密钥。
 
-服务令牌和项目接入密钥都属于本机秘密：不要提交到仓库，不要通过聊天或日志明文传播；轮换后同步更新本机配置。`dsh-trace` 与 `push-trace.py` 会对终端错误、`--json` 输出、异常、日志、服务端回执与错误信息（包括对象 key、多层嵌套以及 JSON 单/多次转义后的字符串）递归脱敏为 `[REDACTED]`；对无法安全解析或不符合预期的错误响应只输出通用 HTTP 摘要，不回显原始响应体。包含换行/控制字符或无法作为 HTTP 头发送的 token、Client ID、Client Secret 会在发出请求前被拒绝，且不会打印原值。配置文件中的项目密钥与 Access 凭据只会在 `init` 绑定的 origin 上使用，切换 `HARNESS_EVAL_URL` 时需要重新 `init` 或显式通过环境变量提供新凭据。
+服务令牌和项目接入密钥都属于本机秘密：不要提交到仓库，不要通过聊天或日志明文传播；轮换后同步更新本机配置。`dsh-trace` 与 `push-trace.py` **不向任何输出透传任意服务端响应内容**：成功回执只解析并输出并校验白名单字段 `status`/`id`/`revision`；失败只输出按 HTTP 状态码或异常类型映射的固定错误摘要，绝不打印原始响应体、HTML/纯文本响应、回显字段、对象 key 或子进程原始 stderr/stdout。对任何仍会输出的字符串（如白名单 `id`、错误摘要）仍会做凭据脱敏兜底，覆盖 JSON 单/多次转义、逐字符 `\uXXXX` 转义（大小写十六进制）、HTML 实体转义与嵌套形式，统一替换为 `[REDACTED]`。包含换行/控制字符或无法作为 HTTP 头发送的 token、Client ID、Client Secret 会在发出请求前被拒绝，且不会打印原值。配置文件中的项目密钥与 Access 凭据只会在 `init` 绑定的 origin 上使用；切换 `HARNESS_EVAL_URL` 或配置中的 origin 损坏时需要重新 `init`，损坏的 origin 不会回退使用旧凭据。
 
 ## 常见错误
 
@@ -158,12 +158,13 @@ pnpm dsh:sync --session <id> --local --outbox /tmp/dsh-outbox
 | `未知参数` / `参数 --xxx 缺少值` / `不需要值` | 检查命令和参数拼写，或查看 `node tools/dsh-trace.mjs --help`；严格解析不会在拼写错误时退回到全量上传 |
 | `缺少实验台地址` / `缺少项目接入密钥` | 设置 `HARNESS_EVAL_URL`、`TRACE_INGEST_TOKEN`，或运行 `node tools/dsh-trace.mjs init`；环境变量优先于配置文件 |
 | `配置文件中的凭据绑定于 ...` | 当前 `HARNESS_EVAL_URL` 与 `init` 时的 origin 不同；重新运行 `init` 保存新地址凭据，或通过环境变量显式提供 `TRACE_INGEST_TOKEN`（及需要的 `CF_ACCESS_*`）。旧凭据不会被发送到新服务器 |
+| `配置文件中的 origin 已损坏` | 配置中的 `origin`/`credentialOrigin` 不是合法的 `scheme://host[:port]`；不会回退到 `url` 或旧凭据，请重新运行 `init` 并重新提供凭据 |
 | `包含换行或控制字符` / `包含无法发送的字符` | 重新配置合法的项目密钥或 Access 凭据；错误输出不会回显原值 |
 | `Cloudflare Access 服务令牌需要同时设置...` | `CF_ACCESS_CLIENT_ID` 与 `CF_ACCESS_CLIENT_SECRET` 必须成对配置 |
 | `找不到会话` / `目录中没有 session.v4.jsonl.zstd` | 确认 `--session` 的 ID 或路径正确，或检查 `DSH_HOME` 是否指向正确的 `~/.dsh` |
 | `无法解压会话文件` / `第 N 行不是有效 JSON` / `第 N 行不是有效事件对象` | 会话文件损坏或未写完；该会话会明确失败且不会生成半成品 Trace，检查源文件或重新生成会话日志，不要提交真实会话数据 |
 | `项目 ID 只能包含...` / `项目 ID 不能超过 240 个字符` | 使用单个安全路径段作为项目 ID，避免默认 outbox 被写到预期目录之外 |
-| `--context` 相关校验错误 | `--context` 必须是 JSON 对象；存在的 `inputSummary`/`outputSummary` 必须是非空字符串且不超过 16000 个 UTF-16 字符；其他字段会被忽略 |
+| `--context` 相关校验错误 | `--context` 必须是 JSON 对象；存在的 `inputSummary`/`outputSummary` 必须是非空字符串、不超过 16000 个 UTF-16 字符且不含 NUL（`U+0000`）或未配对代理项；其他字段会被忽略 |
 | 没有任何导出项 | 当前会话还没有 `turn/end`（轮次未结束），或都被 `--since` 过滤（缺少合法 `turn/end` 时间戳的轮次在 `--since` 下按保守策略跳过）；可先用 `--dry-run --json` 查看 |
 | `HTTP 401` / `HTTP 403` / 跳转到登录页 | 核对项目接入密钥是否已轮换，以及 Access 服务令牌和策略；检查是否配置到了错误的项目 |
 | `HTTP 409` | 同一项目、来源、运行 ID 已有不同内容；保留原 Trace 和人工标注，核对是否手工修改了 `--case`/`--version` 或源会话事件。追加轮次、会话标题或后续模型变化不会再导致旧轮次 409 |
@@ -182,7 +183,7 @@ pnpm typecheck
 pnpm lint
 ```
 
-测试使用 Node 运行时压缩的合成 `session.v4.jsonl.zstd`，覆盖多轮切分、只导出已结束轮次、成功/失败工具、Token/耗时、`runId` 幂等、隐私字段不进入输出、`--local` 输出结构、`--context` 校验与上报失败重试；以及严格参数拒绝（空值、未知/变体/重复参数、`--dry-run`/`--local` 不可被覆盖）、`--local`/`--dry-run` 零网络请求、多工作区 `--all`、服务端错误/回执深度脱敏（含 key、嵌套与转义凭据）、不确定错误不回显原始响应体、含换行凭据拒绝、跨 origin 凭据隔离、默认配置目录 0700 且自定义共享目录权限不变、追加重跑稳定幂等（本地冲突与 HTTP 409 场景）、失败后追加日志重试、交错轮次/重复工具 ID/缺失时间戳/异常 `turn/end` 原因保守处理、非法 turn 编号与事件结构整会话拒绝、损坏日志不生成半成品 Trace、`--dry-run` 与真实生成一致的字段/步骤数/大小校验、项目 ID 路径校验、Unicode 长字段与服务端长度一致。
+测试使用 Node 运行时压缩的合成 `session.v4.jsonl.zstd`，覆盖多轮切分、只导出已结束轮次、成功/失败工具、Token/耗时、`runId` 幂等、隐私字段不进入输出、`--local` 输出结构、`--context` 校验与上报失败重试；以及严格参数拒绝（空值、未知/变体/重复参数、`--dry-run`/`--local` 不可被覆盖、`init` 拒绝命令行明文密钥参数且不回显）、`--local`/`--dry-run` 零网络请求、多工作区 `--all`、对抗性模拟服务端响应（逐字符 `\uXXXX`/大小写/多次 JSON 转义、JSON 键注入、白名单外字段与非法 `id`/`revision`/`status` 类型、HTML/纯文本成功与错误响应）下成功回执只输出白名单字段且终端/`--json`/直接 `push-trace.py` 都不泄露凭据、失败只输出固定 HTTP/异常摘要、子进程原始 stderr/stdout 含凭据也不会输出、含换行凭据拒绝、跨 origin 凭据隔离、损坏配置 origin 安全失败不复用旧凭据并可重新 `init` 修复、默认配置目录 0700 且自定义共享目录权限不变、追加重跑稳定幂等（本地冲突与 HTTP 409 场景）、失败后追加日志重试、交错轮次/轮次窗口外事件（turn/start 前与 turn/end 后）不污染 Token/工具/状态、重复工具 ID/缺失时间戳/异常 `turn/end` 原因保守处理、严格时间戳单位与合理范围（短数字字符串不按年份解析、合法 ISO-8601 正确计算耗时）、非法 turn 编号与事件结构整会话拒绝、损坏日志不生成半成品 Trace、`--dry-run` 与真实生成一致的字段/步骤数/大小/NUL 校验、项目 ID 路径校验、Unicode 长字段与服务端长度一致。
 
 手动端到端检查 `tests/check-ingestion.py` 也包含 DSH 路径：运行时用 Node 生成 zstd 压缩的合成会话日志，经 `dsh-trace.mjs sync -> collect-trace.py -> push-trace.py -> /api/traces` 写入临时 NAS 模式实例的 PostgreSQL，并验证重复上报幂等与人工标注保留。
 

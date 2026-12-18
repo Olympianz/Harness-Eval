@@ -68,6 +68,23 @@ function runToolAsync(args, { home, env = {} }) {
   });
 }
 
+function runPushAsync(traceFile, url, { home, env = {} }) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(PYTHON, [PUSH, traceFile, "--url", url], {
+      env: baseEnv(home, env),
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
+    child.stdout.on("data", (chunk) => { stdout += chunk; });
+    child.stderr.on("data", (chunk) => { stderr += chunk; });
+    child.on("error", reject);
+    child.on("close", (status, signal) => resolve({ status, signal, stdout, stderr }));
+  });
+}
+
 function assistantMessage(seq, time, turn, tokens, extraText = "SECRET_ASSISTANT_MARKER") {
   return {
     type: "assistant/message",
@@ -640,6 +657,12 @@ test("unknown flags, missing values, and invalid combinations fail closed withou
     }
     const initBadCases = [
       ["init", "--toke", "strict-token-secret"],
+      ["init", "--token", "init-cli-secret-marker"],
+      ["init", "--token=init-cli-secret-marker"],
+      ["init", "--client-id", "init-cli-id-marker"],
+      ["init", "--client-id=init-cli-id-marker"],
+      ["init", "--client-secret", "init-cli-secret-marker"],
+      ["init", "--client-secret=init-cli-secret-marker"],
       ["init", "--project="],
       ["init", "--client-id="],
       ["init", "--url", "https://a.example.test", "--url", "https://b.example.test"],
@@ -652,6 +675,9 @@ test("unknown flags, missing values, and invalid combinations fail closed withou
       });
       assert.equal(initBad.status, 2, `args=${args.join(" ")} stderr=${initBad.stderr}`);
       assert.ok(initBad.stderr.trim().length > 0);
+      const initBadText = initBad.stdout + initBad.stderr;
+      assert.equal(initBadText.includes("init-cli-secret-marker"), false, args.join(" "));
+      assert.equal(initBadText.includes("init-cli-id-marker"), false, args.join(" "));
     }
     assert.equal(fs.existsSync(path.join(home, ".config", "harness-eval", "dsh-trace.json")), false);
     assert.equal(server.requests.length, 0);
@@ -817,7 +843,7 @@ test("server errors and receipts redact tokens and Cloudflare secrets from termi
     assert.equal(failedSummary.failed, 3);
     assert.equal(failedSummary.exported, 0);
     for (const item of failedSummary.items) {
-      assert.match(item.error, /\[REDACTED\]/);
+      assert.match(item.error, /^HTTP 400 /);
       for (const marker of [token, accessId, accessSecret]) assert.equal(item.error.includes(marker), false);
     }
     assert.equal(fs.readdirSync(outbox).filter((name) => name.endsWith(".trace.json")).length, 3);
@@ -832,8 +858,10 @@ test("server errors and receipts redact tokens and Cloudflare secrets from termi
     assert.equal(okSummary.exported, 3);
     for (const item of okSummary.items) {
       assert.equal(item.status, "created");
+      assert.deepEqual(Object.keys(item.receipt).sort(), ["id", "revision", "status"]);
+      assert.equal(item.receipt.status, "created");
+      assert.equal(item.receipt.revision, 1);
       assert.match(item.receipt.id, /\[REDACTED\]/);
-      assert.match(item.receipt.echo.authorization, /\[REDACTED\]/);
       for (const marker of [token, accessId, accessSecret]) {
         assert.equal(JSON.stringify(item.receipt).includes(marker), false);
       }
@@ -931,6 +959,7 @@ test("receipt keys, escaped credentials, and uncertain server errors never echo 
         const summary = JSON.parse(result.stdout);
         assert.equal(summary.failed, 3);
         for (const item of summary.items) {
+          assert.match(item.error, /^HTTP 400 /);
           assert.equal(forbidden.some((form) => JSON.stringify(item).includes(form)), false);
         }
       }
@@ -950,6 +979,7 @@ test("receipt keys, escaped credentials, and uncertain server errors never echo 
     assert.equal(okSummary.exported, 3);
     for (const item of okSummary.items) {
       assert.equal(item.status, "created");
+      assert.deepEqual(Object.keys(item.receipt).sort(), ["id", "revision", "status"]);
       assert.match(JSON.stringify(item.receipt), /\[REDACTED\]/);
       for (const form of forbidden) {
         assert.equal(JSON.stringify(item.receipt).includes(form), false);
@@ -978,6 +1008,9 @@ test("receipt keys, escaped credentials, and uncertain server errors never echo 
     });
     assert.equal(direct.status, 0, direct.stderr);
     assert.match(direct.stdout, /\[REDACTED\]/);
+    const directReceipt = JSON.parse(direct.stdout);
+    assert.deepEqual(Object.keys(directReceipt).sort(), ["id", "revision", "status"]);
+    assert.equal(directReceipt.status, "created");
     for (const form of forbidden) {
       assert.equal(direct.stdout.includes(form), false, `direct push leaked form: ${form}`);
     }
@@ -1861,4 +1894,480 @@ test("--dry-run performs the same field, step-count, and size validation as real
   assert.equal(dryUnicodeSummary.exported, 0);
   assert.match(dryUnicodeSummary.items[0].error, /无效的 Unicode/);
   assert.equal(fs.existsSync(dryUnicodeOutbox), false);
+});
+
+test("adversarial server responses cannot echo credentials or inject receipt fields", async () => {
+  const home = tempDir();
+  const sessionFile = writeSession(
+    home + "/.dsh", "workspace-a", "sess-adversarial",
+    syntheticSessionEvents({ sessionId: "sess-adversarial" }),
+  );
+  const token = "adv-token-marker";
+  const accessId = "adv-client-id-marker";
+  const accessSecret = "adv-client-secret-marker";
+  const unicodeEscape = (value, upper = false) => [...value].map((character) => {
+    const hex = character.charCodeAt(0).toString(16).padStart(4, "0");
+    return `\\u${upper ? hex.toUpperCase() : hex}`;
+  }).join("");
+  let mode = "html-error";
+  const server = await startServer((entry, res) => {
+    if (mode === "unicode-receipt") {
+      res.writeHead(201, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({
+        status: "created",
+        id: unicodeEscape(token),
+        revision: 7,
+        [token]: accessSecret,
+        echo: `Bearer ${token}`,
+      }));
+      return;
+    }
+    if (mode === "mixed-receipt") {
+      res.writeHead(201, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({
+        status: "created",
+        id: "receipt-plain",
+        revision: 2,
+        ["__proto__"]: { polluted: true, secret: accessSecret },
+        [token]: { nested: [accessId, accessSecret] },
+        html: `<b>${token}</b>`,
+      }));
+      return;
+    }
+    if (mode === "invalid-id" || mode === "invalid-revision" || mode === "invalid-status") {
+      const payload = { status: "created", id: "receipt-1", revision: 1 };
+      if (mode === "invalid-id") payload.id = { echo: token };
+      if (mode === "invalid-revision") payload.revision = "1";
+      if (mode === "invalid-status") payload.status = `created-${token}`;
+      sendJson(res, 201, payload);
+      return;
+    }
+    if (mode === "html-success") {
+      res.writeHead(201, { "Content-Type": "text/html" });
+      res.end(`<html><body>RAW_HTML_SUCCESS ${token} ${accessSecret}</body></html>`);
+      return;
+    }
+    if (mode === "html-error") {
+      res.writeHead(400, { "Content-Type": "text/html" });
+      res.end(`<html><body>RAW_HTML_ERROR ${token} ${accessSecret}</body></html>`);
+      return;
+    }
+    if (mode === "plain-error") {
+      res.writeHead(400, { "Content-Type": "text/plain" });
+      res.end(`RAW_TEXT_ERROR ${token} ${accessSecret}`);
+      return;
+    }
+    if (mode === "escaped-error") {
+      res.writeHead(400, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({
+        error: `${unicodeEscape(token)} ${unicodeEscape(accessSecret, true)} ${token}`,
+        echo: `Bearer ${token}`,
+      }));
+    }
+  });
+  try {
+    const env = {
+      HARNESS_EVAL_URL: server.url,
+      TRACE_INGEST_TOKEN: token,
+      PROJECT_ID: "proj-adversarial",
+      CF_ACCESS_CLIENT_ID: accessId,
+      CF_ACCESS_CLIENT_SECRET: accessSecret,
+    };
+    const maliciousMarkers = [
+      token,
+      accessId,
+      accessSecret,
+      unicodeEscape(token),
+      unicodeEscape(token, true),
+      unicodeEscape(accessSecret),
+      unicodeEscape(accessSecret, true),
+      "RAW_HTML_SUCCESS",
+      "RAW_HTML_ERROR",
+      "RAW_TEXT_ERROR",
+    ];
+    const outbox = path.join(home, "out-adversarial");
+    const args = ["sync", "--session", sessionFile, "--outbox", outbox, "--json"];
+    const missing = await runToolAsync(args, { home, env });
+    assert.equal(missing.status, 1, missing.stderr);
+    for (const marker of maliciousMarkers) {
+      assert.equal((missing.stdout + missing.stderr).includes(marker), false, `missing marker ${marker}`);
+    }
+    const missingSummary = JSON.parse(missing.stdout);
+    assert.equal(missingSummary.failed, 3);
+    for (const item of missingSummary.items) {
+      assert.equal(item.status, "failed");
+      for (const marker of maliciousMarkers) {
+        assert.equal(JSON.stringify(item).includes(marker), false, `missing item marker ${marker}`);
+      }
+    }
+
+    mode = "unicode-receipt";
+    const unicode = await runToolAsync([
+      "sync", "--session", sessionFile, "--project", "proj-adversarial", "--outbox", outbox, "--json",
+    ], { home, env });
+    assert.equal(unicode.status, 0, unicode.stderr);
+    for (const marker of maliciousMarkers) {
+      assert.equal((unicode.stdout + unicode.stderr).includes(marker), false, `unicode marker ${marker}`);
+    }
+    const unicodeSummary = JSON.parse(unicode.stdout);
+    for (const item of unicodeSummary.items) {
+      assert.equal(item.status, "created");
+      assert.deepEqual(Object.keys(item.receipt).sort(), ["id", "revision", "status"]);
+      assert.equal(item.receipt.status, "created");
+      assert.equal(item.receipt.revision, 7);
+      assert.match(item.receipt.id, /\[REDACTED\]/);
+    }
+    const unicodeTerminal = await runToolAsync([
+      "sync", "--session", sessionFile, "--project", "proj-adversarial", "--outbox", outbox,
+    ], { home, env });
+    assert.equal(unicodeTerminal.status, 0, unicodeTerminal.stderr);
+    for (const marker of maliciousMarkers) {
+      assert.equal((unicodeTerminal.stdout + unicodeTerminal.stderr).includes(marker), false,
+        `terminal marker ${marker}`);
+    }
+    const direct = await runPushAsync(unicodeSummary.items[0].file, server.url, {
+      home,
+      env: {
+        TRACE_INGEST_TOKEN: token,
+        CF_ACCESS_CLIENT_ID: accessId,
+        CF_ACCESS_CLIENT_SECRET: accessSecret,
+      },
+    });
+    assert.equal(direct.status, 0, direct.stderr);
+    const directReceipt = JSON.parse(direct.stdout);
+    assert.deepEqual(Object.keys(directReceipt).sort(), ["id", "revision", "status"]);
+    assert.match(directReceipt.id, /\[REDACTED\]/);
+    for (const marker of maliciousMarkers) {
+      assert.equal((direct.stdout + direct.stderr).includes(marker), false, `direct marker ${marker}`);
+    }
+
+    mode = "mixed-receipt";
+    const mixed = await runToolAsync(args, { home, env });
+    assert.equal(mixed.status, 0, mixed.stderr);
+    const mixedSummary = JSON.parse(mixed.stdout);
+    for (const item of mixedSummary.items) {
+      assert.deepEqual(Object.keys(item.receipt).sort(), ["id", "revision", "status"]);
+      assert.equal(item.receipt.id, "receipt-plain");
+      assert.equal(item.receipt.revision, 2);
+      assert.equal(JSON.stringify(item.receipt).includes("polluted"), false);
+      for (const marker of maliciousMarkers) {
+        assert.equal(JSON.stringify(item.receipt).includes(marker), false, `mixed marker ${marker}`);
+      }
+    }
+
+    for (const failureMode of [
+      "invalid-id", "invalid-revision", "invalid-status",
+      "html-success", "html-error", "plain-error", "escaped-error",
+    ]) {
+      mode = failureMode;
+      const failed = await runToolAsync(args, { home, env });
+      assert.equal(failed.status, 1, `${failureMode}: ${failed.stderr}`);
+      const text = failed.stdout + failed.stderr;
+      for (const marker of maliciousMarkers) {
+        assert.equal(text.includes(marker), false, `${failureMode} marker ${marker}`);
+      }
+      const summary = JSON.parse(failed.stdout);
+      assert.equal(summary.failed, 3, failureMode);
+      for (const item of summary.items) {
+        assert.equal(item.status, "failed", failureMode);
+        assert.equal(item.error.includes("RAW_"), false, failureMode);
+        assert.equal(item.error.includes("<html>"), false, failureMode);
+        assert.equal(item.error.includes("ECHO"), false, failureMode);
+        if (failureMode.endsWith("-error") && failureMode !== "html-success") {
+          assert.match(item.error, /^HTTP 400 /, failureMode);
+        } else {
+          assert.match(item.error, /回执无效/, failureMode);
+        }
+      }
+    }
+  } finally {
+    await server.close();
+  }
+});
+
+test("child process stderr and stdout never echo raw credentials from push failures", async () => {
+  const home = tempDir();
+  const sessionFile = writeSession(
+    home + "/.dsh", "workspace-a", "sess-child",
+    syntheticSessionEvents({ sessionId: "sess-child" }),
+  );
+  const token = "child-token-marker";
+  const accessSecret = "child-secret-marker";
+  const server = await startServer((entry, res) => sendJson(res, 201, { status: "created", id: "x", revision: 1 }));
+  const wrapper = path.join(home, "fake-python.sh");
+  fs.writeFileSync(wrapper, `#!/bin/sh
+case "$1" in
+  *push-trace.py)
+    echo "RAW_CHILD_STDERR ${token} ${accessSecret}" >&2
+    echo "RAW_CHILD_STDOUT ${token} ${accessSecret}"
+    exit 1
+    ;;
+esac
+exec python3 "$@"
+`, { mode: 0o755 });
+  try {
+    const env = {
+      HARNESS_EVAL_URL: server.url,
+      TRACE_INGEST_TOKEN: token,
+      PROJECT_ID: "proj-child",
+      CF_ACCESS_CLIENT_ID: "child-client-id",
+      CF_ACCESS_CLIENT_SECRET: accessSecret,
+      PYTHON: wrapper,
+    };
+    for (const extra of [["--json"], []]) {
+      const result = await runToolAsync([
+        "sync", "--session", sessionFile, "--project", "proj-child",
+        "--outbox", path.join(home, "out-child"), ...extra,
+      ], { home, env });
+      assert.equal(result.status, 1, result.stderr);
+      const text = result.stdout + result.stderr;
+      assert.equal(text.includes(token), false);
+      assert.equal(text.includes(accessSecret), false);
+      assert.equal(text.includes("RAW_CHILD_STDERR"), false);
+      assert.equal(text.includes("RAW_CHILD_STDOUT"), false);
+      if (extra.length) {
+        const summary = JSON.parse(result.stdout);
+        assert.equal(summary.failed, 3);
+        for (const item of summary.items) {
+          assert.equal(item.status, "failed");
+          assert.match(item.error, /push-trace\.py 失败/);
+          assert.equal(JSON.stringify(item).includes(token), false);
+        }
+      }
+    }
+  } finally {
+    await server.close();
+  }
+});
+
+test("events before turn/start or after turn/end never pollute any turn", () => {
+  const home = tempDir();
+  const events = [
+    { type: "session", version: 4, id: "sess-window", createdAt: 900, cwd: "/tmp/synthetic", isSeeded: false, delegationDepth: 0 },
+    { type: "model/selection", seq: 1, time: 900, data: { provider: "deepseek", model: "model-window" } },
+    // Pre-start pollution: tokens, tool results/calls, and events without a turn marker.
+    assistantMessage(2, 910, 1, 77),
+    { type: "assistant/message", seq: 3, time: 915, data: { step: 1, message: { role: "assistant", content: [], source: { kind: "model" }, id: "a0" }, usage: { totalTokens: 888 } } },
+    { type: "tool/result", seq: 4, time: 920, data: { turn: 1, message: { toolCallId: "c1", isError: false } } },
+    { type: "tool/call", seq: 5, time: 930, data: { turn: 1, callId: "pre", name: "pre_start_tool" } },
+    { type: "turn/start", seq: 6, time: 1000, data: { turn: 1 } },
+    assistantMessage(7, 1100, 1, 10),
+    { type: "tool/call", seq: 8, time: 1200, data: { turn: 1, callId: "c1", name: "real_tool" } },
+    { type: "turn/end", seq: 9, time: 2000, data: { turn: 1, reason: { kind: "completed" } } },
+    // Post-end pollution for turn 1 must never re-enter turn 1 or leak into turn 2.
+    assistantMessage(10, 2100, 1, 999),
+    { type: "tool/call", seq: 11, time: 2200, data: { turn: 1, callId: "post", name: "post_end_tool" } },
+    { type: "tool/result", seq: 12, time: 2250, data: { turn: 1, message: { toolCallId: "post", isError: false } } },
+    { type: "assistant/message", seq: 13, time: 2260, data: { step: 1, message: { role: "assistant", content: [], source: { kind: "model" }, id: "a2" }, usage: { totalTokens: 555 } } },
+    { type: "turn/start", seq: 14, time: 3000, data: { turn: 2 } },
+    assistantMessage(15, 3100, 2, 5),
+    { type: "turn/end", seq: 16, time: 3500, data: { turn: 2, reason: { kind: "completed" } } },
+  ];
+  const sessionFile = writeSession(home + "/.dsh", "workspace-a", "sess-window", events);
+  const outbox = path.join(home, "out-window");
+  const result = runTool([
+    "sync", "--session", sessionFile, "--local", "--project", "proj-window", "--outbox", outbox, "--json",
+  ], { home });
+  assert.equal(result.status, 0, result.stderr);
+  const traces = new Map(readTraces(outbox).map((trace) => [trace.runId, trace]));
+  assert.equal(traces.size, 2);
+  const first = traces.get("sess-window-turn-1");
+  assert.equal(first.tokens, 10);
+  assert.equal(first.durationMs, 1000);
+  assert.deepEqual(first.steps, [{ stage: "Tool", name: "real_tool", status: "error" }]);
+  const second = traces.get("sess-window-turn-2");
+  assert.equal(second.tokens, 5);
+  assert.equal(second.durationMs, 500);
+  assert.deepEqual(second.steps, []);
+  const serialized = JSON.stringify([...traces.values()]);
+  assert.equal(serialized.includes("pre_start_tool"), false);
+  assert.equal(serialized.includes("post_end_tool"), false);
+  assert.equal(serialized.includes("77"), false);
+  assert.equal(serialized.includes("888"), false);
+  assert.equal(serialized.includes("555"), false);
+});
+
+test("NUL characters are rejected by dry-run, local generation, and context validation", () => {
+  const home = tempDir();
+  const nulEvents = [
+    { type: "session", version: 4, id: "sess-nul", createdAt: 900, cwd: "/tmp/synthetic", isSeeded: false, delegationDepth: 0 },
+    { type: "model/selection", seq: 1, time: 900, data: { provider: "deepseek", model: "model-nul" } },
+    { type: "turn/start", seq: 2, time: 1000, data: { turn: 1 } },
+    { type: "tool/call", seq: 3, time: 1100, data: { turn: 1, callId: "c1", name: "bad\u0000tool" } },
+    { type: "turn/end", seq: 4, time: 1200, data: { turn: 1, reason: { kind: "completed" } } },
+  ];
+  const nulSession = writeSession(home + "/.dsh", "workspace-a", "sess-nul", nulEvents);
+  for (const mode of ["--dry-run", "--local"]) {
+    const outbox = path.join(home, `out-nul-${mode}`);
+    const result = runTool([
+      "sync", "--session", nulSession, "--project", "proj-nul", "--outbox", outbox, mode, "--json",
+    ], { home });
+    assert.equal(result.status, 1, `${mode}: ${result.stderr}`);
+    const summary = JSON.parse(result.stdout);
+    assert.equal(summary.failed, 1, mode);
+    assert.equal(summary.exported, 0, mode);
+    assert.match(summary.items[0].error, /NUL/, mode);
+    assert.equal(fs.existsSync(outbox), false, mode);
+  }
+
+  const normalEvents = [
+    { type: "session", version: 4, id: "sess-nul-context", createdAt: 900, cwd: "/tmp/synthetic", isSeeded: false, delegationDepth: 0 },
+    { type: "model/selection", seq: 1, time: 900, data: { provider: "deepseek", model: "model-nul" } },
+    { type: "turn/start", seq: 2, time: 1000, data: { turn: 1 } },
+    assistantMessage(3, 1100, 1, 3),
+    { type: "turn/end", seq: 4, time: 1200, data: { turn: 1, reason: { kind: "completed" } } },
+  ];
+  const normalSession = writeSession(home + "/.dsh", "workspace-a", "sess-nul-context", normalEvents);
+  for (const field of ["inputSummary", "outputSummary"]) {
+    const contextFile = path.join(home, `nul-context-${field}.json`);
+    fs.writeFileSync(contextFile, JSON.stringify({ [field]: "summary\u0000with-nul" }));
+    for (const mode of ["--dry-run", "--local"]) {
+      const outbox = path.join(home, `out-nul-context-${field}-${mode}`);
+      const result = runTool([
+        "sync", "--session", normalSession, "--project", "proj-nul",
+        "--context", contextFile, "--outbox", outbox, mode, "--json",
+      ], { home });
+      assert.equal(result.status, 2, `${field} ${mode}: ${result.stderr}`);
+      assert.match(result.stderr, /NUL/);
+      assert.equal(fs.existsSync(outbox), false);
+    }
+  }
+});
+
+test("corrupted config origin fails safely and never falls back to old credentials", async () => {
+  const home = tempDir();
+  const sessionFile = writeSession(
+    home + "/.dsh", "workspace-a", "sess-origin-corrupt",
+    syntheticSessionEvents({ sessionId: "sess-origin-corrupt" }),
+  );
+  const server = await startServer((entry, res) => sendJson(res, 201, { status: "created", id: "x", revision: 1 }));
+  const tokenA = "corrupt-old-token-marker";
+  const idA = "corrupt-old-client-id";
+  const secretA = "corrupt-old-client-secret-marker";
+  const tokenB = "corrupt-new-token-marker";
+  const configDir = path.join(home, ".config", "harness-eval");
+  const configPath = path.join(configDir, "dsh-trace.json");
+  fs.mkdirSync(configDir, { recursive: true });
+  try {
+    for (const origin of ["not-a-url", `${server.url}/extra`, 123, ""]) {
+      fs.writeFileSync(configPath, JSON.stringify({
+        url: server.url,
+        origin,
+        projectId: "proj-origin",
+        token: tokenA,
+        cfAccessClientId: idA,
+        cfAccessClientSecret: secretA,
+      }), { mode: 0o600 });
+      const outbox = path.join(home, `out-corrupt-${String(origin).replace(/[^a-z0-9]/gi, "_")}`);
+      const result = await runToolAsync([
+        "sync", "--session", sessionFile, "--project", "proj-origin", "--outbox", outbox, "--json",
+      ], { home });
+      assert.equal(result.status, 2, `origin=${origin} stderr=${result.stderr}`);
+      assert.match(result.stderr, /origin|重新运行/);
+      const text = result.stdout + result.stderr;
+      for (const marker of [tokenA, idA, secretA]) assert.equal(text.includes(marker), false);
+      assert.equal(server.requests.length, 0);
+      assert.equal(fs.existsSync(outbox), false);
+    }
+
+    fs.writeFileSync(configPath, JSON.stringify({
+      url: server.url,
+      origin: "not-a-url",
+      projectId: "proj-origin",
+      token: tokenA,
+    }), { mode: 0o600 });
+    const before = fs.readFileSync(configPath, "utf8");
+    const reinitMissing = await runToolAsync(["init"], {
+      home,
+      env: { HARNESS_EVAL_URL: server.url, PROJECT_ID: "proj-origin" },
+    });
+    assert.equal(reinitMissing.status, 2, reinitMissing.stderr);
+    assert.match(reinitMissing.stderr, /origin|重新运行|TRACE_INGEST_TOKEN/);
+    assert.equal(fs.readFileSync(configPath, "utf8"), before);
+    assert.equal((reinitMissing.stdout + reinitMissing.stderr).includes(tokenA), false);
+    assert.equal(server.requests.length, 0);
+
+    const reinit = await runToolAsync(["init", "--json"], {
+      home,
+      env: {
+        HARNESS_EVAL_URL: server.url,
+        TRACE_INGEST_TOKEN: tokenB,
+        PROJECT_ID: "proj-origin",
+      },
+    });
+    assert.equal(reinit.status, 0, reinit.stderr);
+    const repaired = JSON.parse(fs.readFileSync(configPath, "utf8"));
+    assert.equal(repaired.origin, server.url);
+    assert.equal(repaired.token, tokenB);
+    assert.equal(JSON.stringify(repaired).includes(tokenA), false);
+    assert.equal(JSON.stringify(repaired).includes(secretA), false);
+    assert.equal((reinit.stdout + reinit.stderr).includes(tokenB), false);
+
+    const syncOk = await runToolAsync([
+      "sync", "--session", sessionFile, "--project", "proj-origin",
+      "--outbox", path.join(home, "out-origin-repaired"), "--json",
+    ], { home });
+    assert.equal(syncOk.status, 0, syncOk.stderr);
+    assert.equal(JSON.parse(syncOk.stdout).failed, 0);
+    assert.equal(server.requests.every((request) => request.headers.authorization === `Bearer ${tokenB}`), true);
+  } finally {
+    await server.close();
+  }
+});
+
+test("timestamps require strict units or ISO-8601 and reject short numeric years", () => {
+  const home = tempDir();
+  const events = [
+    { type: "session", version: 4, id: "sess-time", createdAt: 900, cwd: "/tmp/synthetic", isSeeded: false, delegationDepth: 0 },
+    { type: "model/selection", seq: 1, time: 900, data: { provider: "deepseek", model: "model-time" } },
+    { type: "turn/start", seq: 2, time: 1000, data: { turn: 1 } },
+    { type: "turn/end", seq: 3, time: "2026", data: { turn: 1, reason: { kind: "completed" } } },
+    { type: "turn/start", seq: 4, time: "2026", data: { turn: 2 } },
+    { type: "turn/end", seq: 5, time: 2000, data: { turn: 2, reason: { kind: "completed" } } },
+    { type: "turn/start", seq: 6, time: "2026-12-18T10:00:00Z", data: { turn: 3 } },
+    { type: "turn/end", seq: 7, time: "2026-12-18T10:00:01.500Z", data: { turn: 3, reason: { kind: "completed" } } },
+    { type: "turn/start", seq: 8, time: "2026-12-18T12:00:00+02:00", data: { turn: 4 } },
+    { type: "turn/end", seq: 9, time: "2026-12-18T10:00:02Z", data: { turn: 4, reason: { kind: "completed" } } },
+    { type: "turn/start", seq: 10, time: 1000.5, data: { turn: 5 } },
+    { type: "turn/end", seq: 11, time: 2000, data: { turn: 5, reason: { kind: "completed" } } },
+    { type: "turn/start", seq: 12, time: -1000, data: { turn: 6 } },
+    { type: "turn/end", seq: 13, time: 2000, data: { turn: 6, reason: { kind: "completed" } } },
+    { type: "turn/start", seq: 14, time: 1e20, data: { turn: 7 } },
+    { type: "turn/end", seq: 15, time: 2000, data: { turn: 7, reason: { kind: "completed" } } },
+    { type: "turn/start", seq: 16, time: "2026-02-30T00:00:00Z", data: { turn: 8 } },
+    { type: "turn/end", seq: 17, time: "2026-03-01T00:00:00Z", data: { turn: 8, reason: { kind: "completed" } } },
+    { type: "turn/start", seq: 18, time: 1000, data: { turn: 9 } },
+    { type: "turn/end", seq: 19, time: 2000, data: { turn: 9, reason: { kind: "completed" } } },
+    { type: "turn/start", seq: 20, timestamp: 1500, data: { turn: 10 } },
+    { type: "turn/end", seq: 21, timestamp: 2500, data: { turn: 10, reason: { kind: "completed" } } },
+  ];
+  const sessionFile = writeSession(home + "/.dsh", "workspace-a", "sess-time", events);
+  const outbox = path.join(home, "out-time");
+  const result = runTool([
+    "sync", "--session", sessionFile, "--local", "--project", "proj-time", "--outbox", outbox, "--json",
+  ], { home });
+  assert.equal(result.status, 0, result.stderr);
+  const traces = new Map(readTraces(outbox).map((trace) => [trace.runId, trace]));
+  assert.equal(traces.size, 10);
+  for (const turn of [1, 2, 5, 6, 7, 8]) {
+    assert.equal("durationMs" in traces.get(`sess-time-turn-${turn}`), false, `turn ${turn}`);
+  }
+  assert.equal(traces.get("sess-time-turn-3").durationMs, 1500);
+  assert.equal(traces.get("sess-time-turn-4").durationMs, 2000);
+  assert.equal(traces.get("sess-time-turn-9").durationMs, 1000);
+  assert.equal(traces.get("sess-time-turn-10").durationMs, 1000);
+
+  const shortSince = runTool([
+    "sync", "--session", sessionFile, "--dry-run", "--since", "2026", "--json",
+  ], { home });
+  assert.equal(shortSince.status, 2, shortSince.stderr);
+  assert.match(shortSince.stderr, /--since/);
+  const isoSince = runTool([
+    "sync", "--session", sessionFile, "--dry-run", "--since", "2026-12-18T10:00:01Z", "--json",
+  ], { home });
+  assert.equal(isoSince.status, 0, isoSince.stderr);
+  assert.equal(JSON.parse(isoSince.stdout).exported, 2);
+  assert.deepEqual(JSON.parse(isoSince.stdout).items.map((item) => item.runId), [
+    "sess-time-turn-3", "sess-time-turn-4",
+  ]);
 });

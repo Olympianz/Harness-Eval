@@ -18,9 +18,7 @@
     "cf:login": "wrangler login",
     "cf:whoami": "wrangler whoami",
     "cf:logs": "wrangler tail harness-eval-lab",
-    "cf:rollback": "wrangler rollback --name harness-eval-lab",
-    "dsh:init": "node tools/dsh-trace.mjs init",
-    "dsh:sync": "node tools/dsh-trace.mjs sync"
+    "cf:rollback": "wrangler rollback --name harness-eval-lab"
   },
   "dependencies": {
     "@base-ui/react": "^1.7.0",
