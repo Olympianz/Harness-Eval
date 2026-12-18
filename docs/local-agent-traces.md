@@ -86,7 +86,7 @@ python3 tools/push-trace.py "$TRACE_FILE"
 
 ```bash
 python3 -B -m unittest discover -s tests -v
-node --test tests/eval.test.mjs
+node --test tests/*.test.mjs
 pnpm typecheck
 pnpm lint
 pnpm deploy:dry-run
